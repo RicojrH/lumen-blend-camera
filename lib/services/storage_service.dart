@@ -9,15 +9,14 @@ import '../models/app_settings.dart';
 import '../models/gallery_item.dart';
 import '../models/standee_asset.dart';
 import '../platform/blob_store.dart';
-import 'auto_matte_engine.dart';
 
 /// Cross-platform persistence service (iOS / Android / Desktop / Web)
 /// backed by `PlatformBlobStore` + `SharedPreferences`.
 class StorageService {
-  static const _assetsKey = 'lumen_standee_assets_v1';
+  static const _assetsKey = 'lumen_standee_assets_v3';
   static const _galleryKey = 'lumen_gallery_items_v1';
   static const _settingsKey = 'lumen_app_settings_v1';
-  static const _seededKey = 'lumen_built_in_seeded_v1';
+  static const _seededKey = 'lumen_built_in_seeded_asoul_v3';
 
   final Uuid _uuid = const Uuid();
   final PlatformBlobStore blobStore = createPlatformBlobStore();
@@ -28,8 +27,9 @@ class StorageService {
     await blobStore.init();
   }
 
-  /// Loads standee assets and automatically seeds built-in anime samples on first run
-  /// (and re-seeds cleanly in memory when running in Web browser sessions).
+  /// Loads standee assets and seeds the 4 pre-matted A-SOUL standees
+  /// (嘉然、贝拉、乃琳、向晚) instantaneously (<100ms, zero startup CPU matting)
+  /// while preserving all user-imported custom standees.
   Future<List<StandeeAsset>> loadOrSeedStandees() async {
     final existing = await loadStandees();
     final validExisting =
@@ -40,80 +40,109 @@ class StorageService {
       return validExisting;
     }
 
-    final samples = <({String asset, String name, String id})>[
+    // Preserve user-imported custom standees from earlier versions
+    final userCustom = validExisting.where((e) => !e.isBuiltIn).toList();
+
+    const samples = <({
+      String id,
+      String name,
+      String pngAsset,
+      String origAsset,
+      int width,
+      int height,
+    })>[
       (
-        id: 'builtin_mira',
-        name: '米拉 · 银发相机少女',
-        asset: 'assets/samples/standees/standee_mira.jpg',
+        id: 'asoul_diana',
+        name: '嘉然 · Diana',
+        pngAsset: 'assets/samples/standees/standee_diana.png',
+        origAsset: 'assets/samples/standees/standee_diana.jpg',
+        width: 566,
+        height: 1103,
       ),
       (
-        id: 'builtin_ren',
-        name: '凛 · 机能风街头少年',
-        asset: 'assets/samples/standees/standee_ren.jpg',
+        id: 'asoul_bella',
+        name: '贝拉 · Bella',
+        pngAsset: 'assets/samples/standees/standee_bella.png',
+        origAsset: 'assets/samples/standees/standee_bella.jpg',
+        width: 609,
+        height: 1241,
+      ),
+      (
+        id: 'asoul_eileen',
+        name: '乃琳 · Eileen',
+        pngAsset: 'assets/samples/standees/standee_eileen.png',
+        origAsset: 'assets/samples/standees/standee_eileen.jpg',
+        width: 499,
+        height: 1150,
+      ),
+      (
+        id: 'asoul_ava',
+        name: '向晚 · Ava',
+        pngAsset: 'assets/samples/standees/standee_ava.png',
+        origAsset: 'assets/samples/standees/standee_ava.jpg',
+        width: 787,
+        height: 1202,
       ),
     ];
 
-    final list = List<StandeeAsset>.from(validExisting);
-    for (final s in samples) {
-      if (list.any(
-          (item) => item.id == s.id && blobStore.existsSync(item.cutoutPath))) {
-        continue;
-      }
+    // Copy pre-matted studio-grade RGBA PNGs concurrently for instant cold start!
+    final futures = samples.map((s) async {
       try {
-        final rawData = await rootBundle.load(s.asset);
-        final rawBytes = rawData.buffer.asUint8List(
-          rawData.offsetInBytes,
-          rawData.lengthInBytes,
+        final pngData = await rootBundle.load(s.pngAsset);
+        final pngBytes = pngData.buffer.asUint8List(
+          pngData.offsetInBytes,
+          pngData.lengthInBytes,
         );
-
-        final origPath =
-            await blobStore.writeBytes('standees', '${s.id}_orig.jpg', rawBytes);
-
-        final matte = await AutoMatteEngine.processBytes(
-          inputBytes: rawBytes,
-          config: const MatteConfig(
-            mode: MatteMode.animeLineAware,
-            tolerance: 28.0,
-            softness: 16.0,
-            featherRadius: 1.0,
-            defringeStrength: 0.88,
-            edgeShrink: 1,
-            autoCrop: true,
-          ),
-          maxDimension: kIsWeb ? 960 : 1400,
-        );
-
         final cutoutPath = await blobStore.writeBytes(
           'standees',
           '${s.id}_cutout.png',
-          matte.pngBytes,
+          pngBytes,
         );
 
-        list.add(
-          StandeeAsset(
-            id: s.id,
-            name: s.name,
-            cutoutPath: cutoutPath,
-            originalPath: origPath,
-            width: matte.width,
-            height: matte.height,
-            createdAt: DateTime.now(),
-            isBuiltIn: true,
-            matteMethod: matte.methodUsed,
-          ),
+        String? origPath;
+        try {
+          final origData = await rootBundle.load(s.origAsset);
+          final origBytes = origData.buffer.asUint8List(
+            origData.offsetInBytes,
+            origData.lengthInBytes,
+          );
+          origPath = await blobStore.writeBytes(
+            'standees',
+            '${s.id}_orig.jpg',
+            origBytes,
+          );
+        } catch (_) {}
+
+        return StandeeAsset(
+          id: s.id,
+          name: s.name,
+          cutoutPath: cutoutPath,
+          originalPath: origPath,
+          width: s.width,
+          height: s.height,
+          createdAt: DateTime.now(),
+          isBuiltIn: true,
+          matteMethod: 'studio_precut_rgba',
         );
       } catch (e) {
         debugPrint('Failed seeding built-in standee ${s.id}: $e');
+        return null;
       }
-    }
+    });
 
+    final seededBuiltIns =
+        (await Future.wait(futures)).whereType<StandeeAsset>().toList();
+
+    final list = <StandeeAsset>[...userCustom, ...seededBuiltIns];
     await saveStandees(list);
     await _prefs.setBool(_seededKey, true);
     return list;
   }
 
   Future<List<StandeeAsset>> loadStandees() async {
-    final raw = _prefs.getString(_assetsKey);
+    final raw = _prefs.getString(_assetsKey) ??
+        _prefs.getString('lumen_standee_assets_v2') ??
+        _prefs.getString('lumen_standee_assets_v1');
     if (raw == null || raw.isEmpty) return [];
     try {
       final decoded = jsonDecode(raw) as List<dynamic>;

@@ -3,12 +3,10 @@ import 'package:flutter/material.dart';
 import '../models/gallery_item.dart';
 import '../state/app_controller.dart';
 import '../theme/app_theme.dart';
-import '../widgets/author_info_sheet.dart';
 import 'ai_engine_screen.dart';
 import 'photo_editor_screen.dart';
 
-/// Feature 2a: Gallery screen displaying all finished composites with non-destructive
-/// recipes, AI-relight badges, quick system-album export, and entry to PhotoEditorScreen.
+/// Clean minimalist Gallery displaying rendered composites with non-destructive recipes.
 class GalleryScreen extends StatefulWidget {
   final AppController controller;
 
@@ -50,8 +48,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: AppTheme.surfaceDark,
-        title: const Text('删除成品图'),
-        content: Text('确定删除「${item.title}」及其溶图工程数据吗？此操作无法撤销。'),
+        title: const Text('删除作品'),
+        content: Text('确定删除「${item.title}」吗？此操作无法撤销。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -72,100 +70,64 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final aiCount = _ctrl.gallery.where((e) => e.hasAiEnhancement).length;
     final items = _onlyAiEnhanced
         ? _ctrl.gallery.where((e) => e.hasAiEnhancement).toList()
         : _ctrl.gallery;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text('溶图图库 (${_ctrl.gallery.length})'),
+        title: Text('图库 (${_ctrl.gallery.length})'),
         actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 10),
-            child: OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                side: BorderSide(
-                  color: _ctrl.settings.isAiConfigured
-                      ? AppTheme.accentMint
-                      : AppTheme.accentAmber.withValues(alpha: 0.75),
-                ),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              ),
-              onPressed: () => AiEngineScreen.push(context, _ctrl),
-              icon: Icon(
-                Icons.auto_awesome_rounded,
-                size: 15,
-                color: _ctrl.settings.isAiConfigured
-                    ? AppTheme.accentMint
-                    : AppTheme.accentAmber,
-              ),
-              label: Text(
-                'AI 引擎接入',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: _ctrl.settings.isAiConfigured
-                      ? AppTheme.accentMint
-                      : AppTheme.accentAmber,
-                ),
-              ),
+          IconButton(
+            tooltip: 'AI 精修引擎配置',
+            icon: Icon(
+              Icons.auto_awesome_rounded,
+              size: 20,
+              color: _ctrl.settings.isAiConfigured
+                  ? AppTheme.accentMint
+                  : AppTheme.accentAmber,
             ),
+            onPressed: () => AiEngineScreen.push(context, _ctrl),
           ),
         ],
       ),
       body: Column(
         children: [
-          // Filter Strip
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
-            child: Row(
-              children: [
-                ChoiceChip(
-                  label: Text('全部成品 (${_ctrl.gallery.length})'),
-                  selected: !_onlyAiEnhanced,
-                  onSelected: (_) => setState(() => _onlyAiEnhanced = false),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(
-                    'AI 精修 (${_ctrl.gallery.where((e) => e.hasAiEnhancement).length})',
+          if (aiCount > 0)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Row(
+                children: [
+                  ChoiceChip(
+                    label: Text('全部 (${_ctrl.gallery.length})'),
+                    selected: !_onlyAiEnhanced,
+                    onSelected: (_) => setState(() => _onlyAiEnhanced = false),
                   ),
-                  selected: _onlyAiEnhanced,
-                  onSelected: (_) => setState(() => _onlyAiEnhanced = true),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: Text('AI 精修 ($aiCount)'),
+                    selected: _onlyAiEnhanced,
+                    onSelected: (_) => setState(() => _onlyAiEnhanced = true),
+                  ),
+                ],
+              ),
             ),
-          ),
-
           Expanded(
             child: items.isEmpty
                 ? _buildEmptyState()
                 : GridView.builder(
-                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
+                    padding: const EdgeInsets.fromLTRB(14, 6, 14, 24),
                     gridDelegate:
                         const SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: 2,
                       mainAxisSpacing: 12,
                       crossAxisSpacing: 12,
-                      childAspectRatio: 0.66,
+                      childAspectRatio: 0.68,
                     ),
                     itemCount: items.length,
                     itemBuilder: (context, idx) => _buildCard(items[idx]),
                   ),
-          ),
-          SafeArea(
-            top: false,
-            child: GestureDetector(
-              onTap: () => AuthorInfoSheet.show(context, _ctrl),
-              child: const Padding(
-                padding: EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  '作者：@没品人类之一 · B站：https://space.bilibili.com/396896138',
-                  style: TextStyle(color: AppTheme.textMuted, fontSize: 11),
-                ),
-              ),
-            ),
           ),
         ],
       ),
@@ -179,32 +141,38 @@ class _GalleryScreenState extends State<GalleryScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.photo_filter_rounded,
-                size: 54, color: AppTheme.textMuted),
-            const SizedBox(height: 14),
+            const Icon(
+              Icons.photo_filter_rounded,
+              size: 46,
+              color: AppTheme.textMuted,
+            ),
+            const SizedBox(height: 12),
             Text(
-              _onlyAiEnhanced ? '还没有经过 AI 深度精修的成品' : '图库里还没有溶图成品',
+              _onlyAiEnhanced ? '暂无 AI 精修成品' : '暂无溶图作品',
               style: const TextStyle(
                 color: AppTheme.textPrimary,
-                fontSize: 16,
+                fontSize: 15.5,
                 fontWeight: FontWeight.w600,
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             const Text(
-              '回到取景相机按下快门，即可生成光影匹配的成品图，并在图库中随时无损微调光影、换立绘或再次溶图。',
+              '在取景界面按下快门，即可生成光影融合作品并支持无损重调',
               textAlign: TextAlign.center,
-              style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+              style: TextStyle(color: AppTheme.textSecondary, fontSize: 12.5),
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 18),
             FilledButton.icon(
               style: FilledButton.styleFrom(
                 backgroundColor: AppTheme.accentAmber,
                 foregroundColor: Colors.black,
               ),
               onPressed: () => Navigator.of(context).pop(),
-              icon: const Icon(Icons.camera_alt_rounded, size: 18),
-              label: const Text('回到取景相机拍摄'),
+              icon: const Icon(Icons.camera_alt_rounded, size: 17),
+              label: const Text(
+                '返回取景拍摄',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
           ],
         ),
@@ -228,8 +196,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
       child: Container(
         decoration: BoxDecoration(
           color: AppTheme.surfaceDark,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: AppTheme.borderSubtle),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppTheme.borderHairline),
         ),
         clipBehavior: Clip.antiAlias,
         child: Stack(
@@ -239,12 +207,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
               item.displayPath,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => const Center(
-                child: Icon(Icons.broken_image_outlined,
-                    color: AppTheme.textMuted),
+                child: Icon(
+                  Icons.broken_image_outlined,
+                  color: AppTheme.textMuted,
+                ),
               ),
             ),
-
-            // Top badges (AI enhanced & Kelvin)
             Positioned(
               left: 8,
               top: 8,
@@ -253,10 +221,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
                 children: [
                   Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
                     decoration: BoxDecoration(
-                      color: const Color(0xB80A0C10),
-                      borderRadius: BorderRadius.circular(10),
+                      color: const Color(0xB8080A0F),
+                      borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(
                       '${lighting.kelvin.round()}K',
@@ -264,6 +232,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                         color: AppTheme.textPrimary,
                         fontSize: 10,
                         fontWeight: FontWeight.w600,
+                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
@@ -271,69 +240,59 @@ class _GalleryScreenState extends State<GalleryScreen> {
                   if (item.hasAiEnhancement)
                     Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 7, vertical: 3),
+                        horizontal: 6,
+                        vertical: 2.5,
+                      ),
                       decoration: BoxDecoration(
-                        color: AppTheme.accentMint.withValues(alpha: 0.9),
-                        borderRadius: BorderRadius.circular(10),
+                        color: AppTheme.accentMint.withValues(alpha: 0.92),
+                        borderRadius: BorderRadius.circular(8),
                       ),
                       child: const Text(
-                        'AI 精修',
+                        'AI',
                         style: TextStyle(
                           color: Colors.black,
                           fontSize: 10,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w800,
                         ),
                       ),
                     ),
                 ],
               ),
             ),
-
-            // Bottom gradient info & quick menu
             Positioned(
               left: 0,
               right: 0,
               bottom: 0,
               child: Container(
-                padding: const EdgeInsets.fromLTRB(10, 26, 6, 8),
+                padding: const EdgeInsets.fromLTRB(10, 22, 4, 6),
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: [Colors.transparent, Color(0xE80A0C10)],
+                    colors: [Colors.transparent, Color(0xE8080A0F)],
                   ),
                 ),
                 child: Row(
                   children: [
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            item.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          const Text(
-                            '点击调光 / 再次溶图',
-                            style: TextStyle(
-                              color: AppTheme.textSecondary,
-                              fontSize: 10,
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                     PopupMenuButton<String>(
-                      icon: const Icon(Icons.more_vert_rounded,
-                          color: Colors.white70, size: 18),
+                      padding: EdgeInsets.zero,
+                      icon: const Icon(
+                        Icons.more_vert_rounded,
+                        color: Colors.white70,
+                        size: 17,
+                      ),
                       color: AppTheme.surfaceElevated,
                       onSelected: (action) async {
                         if (action == 'export') {
@@ -346,13 +305,17 @@ class _GalleryScreenState extends State<GalleryScreen> {
                         }
                       },
                       itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'export', child: Text('导出至系统相册')),
+                        PopupMenuItem(value: 'export', child: Text('导出至相册')),
                         PopupMenuItem(
-                            value: 'reblend_cam', child: Text('带入相机再次溶图')),
+                          value: 'reblend_cam',
+                          child: Text('带入相机重溶'),
+                        ),
                         PopupMenuItem(
                           value: 'delete',
-                          child: Text('删除作品',
-                              style: TextStyle(color: AppTheme.accentRose)),
+                          child: Text(
+                            '删除',
+                            style: TextStyle(color: AppTheme.accentRose),
+                          ),
                         ),
                       ],
                     ),

@@ -4,8 +4,7 @@ import 'package:flutter/material.dart';
 import '../models/blend_recipe.dart';
 import '../theme/app_theme.dart';
 
-/// Compact viewfinder telemetry HUD displaying live detected Kelvin, EV, light direction,
-/// and interactive Light Azimuth Compass dial for instant manual override.
+/// Minimalist single-line viewfinder telemetry pill (`5600K · AUTO`).
 class LightingHudBar extends StatelessWidget {
   final LightingProfile lighting;
   final PerspectiveState perspective;
@@ -22,91 +21,59 @@ class LightingHudBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final evSign = lighting.exposureEv >= 0 ? '+' : '';
     return GestureDetector(
       onTap: onTapTelemetry,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
-          color: const Color(0xCC0D1119),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(
-            color: lighting.autoMatchEnabled
-                ? AppTheme.accentAmber.withValues(alpha: 0.45)
-                : AppTheme.borderSubtle,
-          ),
+          color: AppTheme.glassDark,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: AppTheme.borderSubtle),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // Ambient color probe swatch
             Container(
-              width: 10,
-              height: 10,
+              width: 8,
+              height: 8,
               decoration: BoxDecoration(
-                color: lighting.ambientColor,
+                color: lighting.keyLightColor,
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.white54, width: 1),
+                border: Border.all(color: Colors.white54, width: 0.8),
               ),
             ),
-            const SizedBox(width: 7),
+            const SizedBox(width: 6),
             Text(
               '${lighting.kelvin.round()}K',
               style: const TextStyle(
                 color: AppTheme.textPrimary,
-                fontSize: 11,
+                fontSize: 11.5,
                 fontWeight: FontWeight.w600,
                 fontFeatures: [FontFeature.tabularFigures()],
               ),
             ),
-            const SizedBox(width: 8),
-            Text(
-              '$evSign${lighting.exposureEv.toStringAsFixed(1)}EV',
-              style: const TextStyle(
-                color: AppTheme.textSecondary,
-                fontSize: 11,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-            const SizedBox(width: 8),
-            // Mini light direction arrow
-            Transform.rotate(
-              angle: lighting.lightAzimuthDeg * math.pi / 180.0,
-              child: const Icon(
-                Icons.arrow_forward_rounded,
-                size: 13,
-                color: AppTheme.accentAmber,
-              ),
-            ),
-            const SizedBox(width: 3),
-            Text(
-              '${lighting.lightAzimuthDeg.round()}°',
-              style: const TextStyle(
-                color: AppTheme.textSecondary,
-                fontSize: 11,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             GestureDetector(
               onTap: onToggleAutoLight,
+              behavior: HitTestBehavior.opaque,
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                 decoration: BoxDecoration(
                   color: lighting.autoMatchEnabled
-                      ? AppTheme.accentMint.withValues(alpha: 0.18)
-                      : AppTheme.surfaceElevated,
-                  borderRadius: BorderRadius.circular(10),
+                      ? AppTheme.accentAmber.withValues(alpha: 0.18)
+                      : const Color(0x18FFFFFF),
+                  borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  lighting.autoMatchEnabled ? 'AUTO' : 'LOCK',
+                  lighting.autoMatchEnabled ? 'AUTO' : '手动',
                   style: TextStyle(
                     color: lighting.autoMatchEnabled
-                        ? AppTheme.accentMint
-                        : AppTheme.textMuted,
+                        ? AppTheme.accentAmber
+                        : AppTheme.textSecondary,
                     fontSize: 9.5,
                     fontWeight: FontWeight.w700,
-                    letterSpacing: 0.6,
+                    letterSpacing: 0.4,
                   ),
                 ),
               ),
@@ -118,8 +85,7 @@ class LightingHudBar extends StatelessWidget {
   }
 }
 
-/// Spacious, ergonomic 360° circular Light Direction Compass with large thumb handle
-/// so users can smoothly steer directional key/rim lighting and cast shadow angle without misclicks.
+/// Clean ergonomic 360° circular Light Direction Compass.
 class LightCompassDial extends StatelessWidget {
   final double azimuthDeg;
   final double size;
@@ -129,7 +95,7 @@ class LightCompassDial extends StatelessWidget {
     super.key,
     required this.azimuthDeg,
     required this.onChanged,
-    this.size = 112,
+    this.size = 96,
   });
 
   void _updateFromLocal(Offset local) {
@@ -182,31 +148,28 @@ class _CompassPainter extends CustomPainter {
     final outerR = size.width * 0.47;
     final trackR = size.width * 0.35;
 
-    // Dial base & subtle border
-    canvas.drawCircle(center, outerR, Paint()..color = const Color(0xE00D1119));
+    canvas.drawCircle(center, outerR, Paint()..color = const Color(0xCC0A0D13));
     canvas.drawCircle(
       center,
       outerR,
       Paint()
         ..color = AppTheme.borderSubtle
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
+        ..strokeWidth = 1.0,
     );
 
-    // Track ring
     canvas.drawCircle(
       center,
       trackR,
       Paint()
-        ..color = AppTheme.borderSubtle.withValues(alpha: 0.9)
+        ..color = const Color(0x28FFFFFF)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.0,
+        ..strokeWidth = 1.6,
     );
 
-    // Cardinal direction labels (上 / 下 / 左 / 右)
-    final labelStyle = const TextStyle(
+    const labelStyle = TextStyle(
       color: AppTheme.textMuted,
-      fontSize: 9.5,
+      fontSize: 9,
       fontWeight: FontWeight.w600,
     );
     void drawDirLabel(String text, Offset pos) {
@@ -217,26 +180,22 @@ class _CompassPainter extends CustomPainter {
       tp.paint(canvas, Offset(pos.dx - tp.width * 0.5, pos.dy - tp.height * 0.5));
     }
 
-    drawDirLabel('上', Offset(center.dx, center.dy - outerR + 9));
-    drawDirLabel('下', Offset(center.dx, center.dy + outerR - 9));
-    drawDirLabel('左', Offset(center.dx - outerR + 9, center.dy));
-    drawDirLabel('右', Offset(center.dx + outerR - 9, center.dy));
+    drawDirLabel('上', Offset(center.dx, center.dy - outerR + 8));
+    drawDirLabel('下', Offset(center.dx, center.dy + outerR - 8));
+    drawDirLabel('左', Offset(center.dx - outerR + 8, center.dy));
+    drawDirLabel('右', Offset(center.dx + outerR - 8, center.dy));
 
-    // Shadow opposite ray (dashed / cool gray)
-    final opposite = center - (sunPos - center) * 0.72;
+    // Shadow opposite ray
+    final opposite = center - (sunPos - center) * 0.68;
     canvas.drawLine(
       center,
       opposite,
       Paint()
-        ..color = AppTheme.accentCyan.withValues(alpha: 0.55)
-        ..strokeWidth = 2.0
+        ..color = Colors.white24
+        ..strokeWidth = 1.6
         ..strokeCap = StrokeCap.round,
     );
-    canvas.drawCircle(
-      opposite,
-      3.5,
-      Paint()..color = AppTheme.accentCyan.withValues(alpha: 0.75),
-    );
+    canvas.drawCircle(opposite, 2.5, Paint()..color = Colors.white38);
 
     // Sun incoming light ray
     canvas.drawLine(
@@ -244,27 +203,26 @@ class _CompassPainter extends CustomPainter {
       sunPos,
       Paint()
         ..color = AppTheme.accentAmber
-        ..strokeWidth = 2.4
+        ..strokeWidth = 2.0
         ..strokeCap = StrokeCap.round,
     );
 
-    // Center character marker
-    canvas.drawCircle(center, 4.5, Paint()..color = Colors.white70);
+    canvas.drawCircle(center, 3.5, Paint()..color = Colors.white70);
 
-    // Large ergonomic glowing sun handle
+    // Ergonomic glowing sun thumb
     canvas.drawCircle(
       sunPos,
-      14.0,
-      Paint()..color = AppTheme.accentAmber.withValues(alpha: 0.24),
+      12.5,
+      Paint()..color = AppTheme.accentAmber.withValues(alpha: 0.22),
     );
-    canvas.drawCircle(sunPos, 9.0, Paint()..color = AppTheme.accentAmber);
+    canvas.drawCircle(sunPos, 7.5, Paint()..color = AppTheme.accentAmber);
     canvas.drawCircle(
       sunPos,
-      9.0,
+      7.5,
       Paint()
         ..color = Colors.white
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6,
+        ..strokeWidth = 1.4,
     );
   }
 

@@ -1,25 +1,28 @@
 import 'package:flutter/material.dart';
 
 class AppTheme {
-  static const Color bgObsidian = Color(0xFF0A0C10);
-  static const Color surfaceDark = Color(0xFF131720);
-  static const Color surfaceElevated = Color(0xFF1B212E);
-  static const Color borderSubtle = Color(0xFF283142);
+  static const Color bgObsidian = Color(0xFF080A0F);
+  static const Color surfaceDark = Color(0xFF11141C);
+  static const Color surfaceElevated = Color(0xFF191E2A);
+  static const Color glassDark = Color(0xCC0D1017);
+  static const Color glassPanel = Color(0xEB0E1118);
+  static const Color borderSubtle = Color(0x1FFFFFFF);
+  static const Color borderHairline = Color(0x14FFFFFF);
 
   static const Color accentAmber = Color(0xFFF5A623);
   static const Color accentCyan = Color(0xFF38BDF8);
   static const Color accentMint = Color(0xFF34D399);
   static const Color accentRose = Color(0xFFFB7185);
 
-  static const Color textPrimary = Color(0xFFF1F5F9);
-  static const Color textSecondary = Color(0xFF94A3B8);
-  static const Color textMuted = Color(0xFF64748B);
+  static const Color textPrimary = Color(0xFFF8FAFC);
+  static const Color textSecondary = Color(0xFF9AA4B2);
+  static const Color textMuted = Color(0xFF647082);
 
   static ThemeData get darkTheme {
     const cjkFallback = <String>[
-      'Microsoft YaHei',
       'PingFang SC',
       'Hiragino Sans GB',
+      'Microsoft YaHei',
       'Noto Sans SC',
       'sans-serif',
     ];
@@ -39,15 +42,16 @@ class AppTheme {
         onSurface: textPrimary,
       ),
       appBarTheme: const AppBarTheme(
-        backgroundColor: Color(0xE60A0C10),
+        backgroundColor: Color(0xF0080A0F),
         foregroundColor: textPrimary,
         elevation: 0,
+        scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
           color: textPrimary,
-          fontSize: 17,
+          fontSize: 16.5,
           fontWeight: FontWeight.w600,
-          letterSpacing: 0.3,
+          letterSpacing: 0.2,
         ),
       ),
       cardTheme: CardThemeData(
@@ -55,21 +59,21 @@ class AppTheme {
         elevation: 0,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
-          side: const BorderSide(color: borderSubtle, width: 1),
+          side: const BorderSide(color: borderHairline, width: 1),
         ),
       ),
       sliderTheme: SliderThemeData(
         activeTrackColor: accentAmber,
-        inactiveTrackColor: borderSubtle,
+        inactiveTrackColor: const Color(0x2EFFFFFF),
         thumbColor: Colors.white,
-        overlayColor: accentAmber.withValues(alpha: 0.18),
-        trackHeight: 3,
-        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+        overlayColor: accentAmber.withValues(alpha: 0.16),
+        trackHeight: 2.5,
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.5),
       ),
       chipTheme: ChipThemeData(
         backgroundColor: surfaceElevated,
-        selectedColor: accentAmber.withValues(alpha: 0.22),
-        side: const BorderSide(color: borderSubtle),
+        selectedColor: accentAmber.withValues(alpha: 0.20),
+        side: const BorderSide(color: borderHairline),
         labelStyle: const TextStyle(color: textPrimary, fontSize: 12),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),

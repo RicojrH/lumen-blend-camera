@@ -5,14 +5,9 @@ import '../models/blend_recipe.dart';
 import '../services/perspective_engine.dart';
 import '../theme/app_theme.dart';
 
-/// Direct on-canvas interactive perspective gizmo:
-/// - In `onePointFloor` / `twoPointCorner` / `simpleHorizon`:
-///   - Drag center `↕` VP handle to adjust horizon height & vanishing X
-///   - Drag Left or Right orange `⟳` wing handles to rotate horizon tilt (`rollDeg`)
-///   - One-tap 「恢复自动」 pill appears whenever user has manually adjusted the horizon!
-/// - In `fourCornerPlane`:
-///   - Renders 4 large tactile corner handles directly on the canvas so users can snap the
-///     perspective plane onto any tabletop, tile floor, stair, or slanted wall!
+/// Clean, restrained on-canvas perspective gizmo.
+/// Only visible & interactive when Perspective Grid mode is explicitly enabled so it
+/// NEVER interferes with character dragging during normal camera framing!
 class InteractiveHorizonOverlay extends StatefulWidget {
   final PerspectiveState perspective;
   final ValueChanged<PerspectiveState> onChanged;
@@ -59,7 +54,7 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
     final alongHorizon =
         deltaFromVp.dx * math.cos(rollRad) + deltaFromVp.dy * math.sin(rollRad);
 
-    final rotateThreshold = (viewportSize.width * 0.16).clamp(52.0, 110.0);
+    final rotateThreshold = (viewportSize.width * 0.16).clamp(52.0, 108.0);
     _isRotatingMode = alongHorizon.abs() > rotateThreshold;
 
     _startViewportPos = pos;
@@ -92,8 +87,11 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
         angleDiffRad += 2.0 * math.pi;
       }
 
-      final nextRoll =
-          (_startRollDeg + angleDiffRad * 180.0 / math.pi).clamp(-38.0, 38.0);
+      double nextRoll =
+          (_startRollDeg + angleDiffRad * 180.0 / math.pi).clamp(-35.0, 35.0);
+      // Gentle magnetic snap to 0° level
+      if (nextRoll.abs() < 0.8) nextRoll = 0.0;
+
       widget.onChanged(
         widget.perspective.copyWith(
           rollDeg: nextRoll,
@@ -103,7 +101,7 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
     } else {
       final dragDelta = pos - _startViewportPos;
       final nextVx =
-          (_startVanishX + dragDelta.dx / viewportSize.width).clamp(0.14, 0.82);
+          (_startVanishX + dragDelta.dx / viewportSize.width).clamp(0.14, 0.86);
       final nextHy =
           (_startHorizonY + dragDelta.dy / viewportSize.height).clamp(0.14, 0.80);
       widget.onChanged(
@@ -143,7 +141,6 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
     final next = List<Offset>.from(widget.perspective.quadCorners);
     next[idx] = Offset(nx, ny);
 
-    // Derive horizonY & rollDeg smoothly from the quad's far edge so shadows & tilt stay aligned
     final farY = ((next[0].dy + next[1].dy) * 0.5 - 0.14).clamp(0.12, 0.78);
     final bottomAngleRad = math.atan2(
       (next[2].dy - next[3].dy) * size.height,
@@ -178,8 +175,8 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
 
         final vx = widget.perspective.vanishingX.clamp(0.10, 0.90) * size.width;
         final hy = widget.perspective.horizonY.clamp(0.12, 0.82) * size.height;
-        final stripWidth = size.width * 1.5;
-        const stripHeight = 48.0;
+        final stripWidth = size.width * 1.4;
+        const stripHeight = 44.0;
         final rollRad = widget.perspective.rollDeg * math.pi / 180.0;
 
         return Stack(
@@ -217,46 +214,6 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
                 ),
               ),
             ),
-
-            // One-tap "恢复自动地平线" pill whenever user manually overrode horizon!
-            if (!widget.perspective.sensorSyncEnabled)
-              Positioned(
-                left: (vx - 60).clamp(12.0, size.width - 134.0),
-                top: (hy - 56).clamp(62.0, size.height - 160.0),
-                child: GestureDetector(
-                  onTap: _onDoubleTap,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: const Color(0xE60D121C),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: AppTheme.accentMint.withValues(alpha: 0.8),
-                      ),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.my_location_rounded,
-                          size: 13,
-                          color: AppTheme.accentMint,
-                        ),
-                        SizedBox(width: 4),
-                        Text(
-                          '恢复自动地平线',
-                          style: TextStyle(
-                            color: AppTheme.accentMint,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
           ],
         );
       },
@@ -265,17 +222,17 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
 
   Widget _buildQuadCornerHandles(Size size) {
     final corners = widget.perspective.quadCorners;
-    const labels = ['远左', '远右', '近右', '近左'];
+    const labels = ['1', '2', '3', '4'];
 
     return Stack(
       clipBehavior: Clip.none,
       children: [
         for (int i = 0; i < 4; i++)
           Positioned(
-            left: corners[i].dx * size.width - 22,
-            top: corners[i].dy * size.height - 22,
-            width: 44,
-            height: 44,
+            left: corners[i].dx * size.width - 20,
+            top: corners[i].dy * size.height - 20,
+            width: 40,
+            height: 40,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onPanStart: (_) => widget.onActiveChanged?.call(true),
@@ -283,19 +240,19 @@ class _InteractiveHorizonOverlayState extends State<InteractiveHorizonOverlay> {
               onPanEnd: (_) => widget.onActiveChanged?.call(false),
               child: Center(
                 child: Container(
-                  width: 30,
-                  height: 30,
+                  width: 24,
+                  height: 24,
                   decoration: BoxDecoration(
-                    color: const Color(0xE00A0C10),
+                    color: AppTheme.glassDark,
                     shape: BoxShape.circle,
-                    border: Border.all(color: AppTheme.accentAmber, width: 2),
+                    border: Border.all(color: AppTheme.accentAmber, width: 1.8),
                   ),
                   alignment: Alignment.center,
                   child: Text(
                     labels[i],
                     style: const TextStyle(
                       color: AppTheme.accentAmber,
-                      fontSize: 8.5,
+                      fontSize: 10,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
@@ -324,100 +281,83 @@ class _HorizonHandlesPainter extends CustomPainter {
     final vx = perspective.vanishingX.clamp(0.10, 0.90) * w;
     final hy = perspective.horizonY.clamp(0.12, 0.82) * h;
 
-    final isLevel = perspective.rollDeg.abs() < 1.2;
+    final isLevel = perspective.rollDeg.abs() < 1.0;
     final vpColor = active
         ? AppTheme.accentAmber
         : isLevel
             ? AppTheme.accentMint
-            : AppTheme.accentCyan;
+            : Colors.white;
 
     canvas.save();
     canvas.translate(vx, hy);
     canvas.rotate(perspective.rollDeg * math.pi / 180.0);
     canvas.translate(-vx, -hy);
 
-    final leftDist = (w * 0.30).clamp(78.0, 140.0);
-    final rightDist = math.min(
-      (w * 0.23).clamp(64.0, 112.0),
-      math.max(58.0, w - 78.0 - vx),
-    );
+    final wingDist = (w * 0.28).clamp(72.0, 126.0);
 
-    canvas.drawLine(
-      Offset(vx - leftDist, hy),
-      Offset(vx + rightDist, hy),
-      Paint()
-        ..color = vpColor.withValues(alpha: active ? 0.65 : 0.32)
-        ..strokeWidth = 1.4,
-    );
-
-    // Center VP drag handle
+    // Center VP handle
     final vpCenter = Offset(vx, hy);
-    canvas.drawCircle(vpCenter, 14, Paint()..color = const Color(0xDC0A0C10));
+    canvas.drawCircle(vpCenter, 12, Paint()..color = const Color(0xCC080A0F));
     canvas.drawCircle(
       vpCenter,
-      12.5,
+      11,
       Paint()
         ..color = vpColor
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.8,
+        ..strokeWidth = 1.6,
     );
-    final iconPaint = Paint()
-      ..color = vpColor
-      ..strokeWidth = 1.5
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round;
-    canvas.drawLine(Offset(vx - 3.5, hy - 2.5), Offset(vx, hy - 6), iconPaint);
-    canvas.drawLine(Offset(vx + 3.5, hy - 2.5), Offset(vx, hy - 6), iconPaint);
-    canvas.drawLine(Offset(vx - 3.5, hy + 2.5), Offset(vx, hy + 6), iconPaint);
-    canvas.drawLine(Offset(vx + 3.5, hy + 2.5), Offset(vx, hy + 6), iconPaint);
+    canvas.drawCircle(vpCenter, 2.5, Paint()..color = vpColor);
 
-    // Left & Right Rotation Wing Handles (`⟳`)
-    for (final gx in [vx - leftDist, vx + rightDist]) {
-      if (gx < 18 || gx > w - 66) continue;
+    // Left & Right minimalist rotation wing handles
+    for (final gx in [vx - wingDist, vx + wingDist]) {
+      if (gx < 22 || gx > w - 22) continue;
       final center = Offset(gx, hy);
-      canvas.drawCircle(center, 13, Paint()..color = const Color(0xE00A0C10));
+      canvas.drawCircle(center, 10, Paint()..color = const Color(0xCC080A0F));
       canvas.drawCircle(
         center,
-        11.5,
+        9,
         Paint()
           ..color = AppTheme.accentAmber
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.7,
+          ..strokeWidth = 1.5,
       );
-      final arcRect = Rect.fromCircle(center: center, radius: 5.5);
+      final arcRect = Rect.fromCircle(center: center, radius: 4.5);
       final arcPaint = Paint()
         ..color = AppTheme.accentAmber
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4
+        ..strokeWidth = 1.3
         ..strokeCap = StrokeCap.round;
-      canvas.drawArc(arcRect, -math.pi * 0.65, math.pi * 0.85, false, arcPaint);
-      canvas.drawArc(arcRect, math.pi * 0.35, math.pi * 0.85, false, arcPaint);
+      canvas.drawArc(arcRect, -math.pi * 0.65, math.pi * 0.8, false, arcPaint);
+      canvas.drawArc(arcRect, math.pi * 0.35, math.pi * 0.8, false, arcPaint);
     }
 
-    final rollSign = perspective.rollDeg >= 0 ? '+' : '';
-    final modeTag = perspective.sensorSyncEnabled ? '自动' : '手动';
-    final tp = TextPainter(
-      text: TextSpan(
-        text: '拖动调高低 · 两侧转倾斜 ($modeTag $rollSign${perspective.rollDeg.toStringAsFixed(1)}°)',
-        style: TextStyle(
-          color: vpColor,
-          fontSize: 9.8,
-          fontWeight: FontWeight.w700,
+    // Compact angle readout badge ONLY while actively dragging or tilted
+    if (active || !isLevel) {
+      final rollSign = perspective.rollDeg >= 0 ? '+' : '';
+      final tp = TextPainter(
+        text: TextSpan(
+          text: '$rollSign${perspective.rollDeg.toStringAsFixed(1)}°',
+          style: TextStyle(
+            color: vpColor,
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
         ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
+        textDirection: TextDirection.ltr,
+      )..layout();
 
-    final pillRect = RRect.fromRectAndRadius(
-      Rect.fromCenter(
-        center: Offset(vx, hy - 24),
-        width: tp.width + 12,
-        height: tp.height + 5,
-      ),
-      const Radius.circular(8),
-    );
-    canvas.drawRRect(pillRect, Paint()..color = const Color(0xCC0A0C10));
-    tp.paint(canvas, Offset(vx - tp.width * 0.5, hy - 24 - tp.height * 0.5));
+      final pillRect = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: Offset(vx, hy - 22),
+          width: tp.width + 12,
+          height: tp.height + 4,
+        ),
+        const Radius.circular(8),
+      );
+      canvas.drawRRect(pillRect, Paint()..color = const Color(0xCC080A0F));
+      tp.paint(canvas, Offset(vx - tp.width * 0.5, hy - 22 - tp.height * 0.5));
+    }
 
     canvas.restore();
   }

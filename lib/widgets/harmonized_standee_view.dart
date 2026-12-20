@@ -6,10 +6,12 @@ import 'package:flutter/material.dart';
 import '../models/blend_recipe.dart';
 import '../services/perspective_engine.dart';
 
-/// Ultra-smooth 60fps standee renderer:
-/// - Renders the GPU-harmonized standee once at a stable base texture size inside a
-///   `RepaintBoundary`, so dragging, pinching, and rotating ONLY updates a 0.1ms GPU
-///   `Transform` matrix (ZERO shader/saveLayer re-execution per gesture frame!).
+/// Ultra-smooth 60/120fps GPU standee renderer with exact optical parity to `CompositorEngine`:
+/// - Isolates ONLY the GPU-harmonized standee inside a `RepaintBoundary` at stable logical size
+///   so 60/120Hz drags, pinches, and rotations update a sub-millisecond GPU `Transform` matrix
+///   WITHOUT re-executing the fragment shader!
+/// - Paints 2-pass multiplicative grounded shadows DIRECTLY onto the parent viewfinder canvas
+///   (NOT inside a `RepaintBoundary`, so `BlendMode.multiply` truly preserves real floor textures!).
 class HarmonizedStandeeView extends StatefulWidget {
   final ui.Image standeeImage;
   final ui.FragmentProgram? shaderProgram;
@@ -71,15 +73,14 @@ class _HarmonizedStandeeViewState extends State<HarmonizedStandeeView> {
         ? perspective.scaleFactorAtY(placement.anchorY)
         : 1.0;
 
-    // Keep base shader canvas size constant across scale/rotate/drag gestures so the
-    // RepaintBoundary caches the GPU-shaded standee texture at 60fps with zero re-shading!
-    final baseH = (viewportSize.height * 0.56).clamp(180.0, 560.0);
+    // Exact parity with CompositorEngine's `bgH * 0.56` baseline
+    final baseH = (viewportSize.height * 0.56).clamp(120.0, 2000.0);
     final aspect = standeeImage.height > 0
         ? standeeImage.width / standeeImage.height
         : 0.66;
-    final baseW = (baseH * aspect).clamp(90.0, 560.0);
+    final baseW = (baseH * aspect).clamp(60.0, 2000.0);
 
-    final totalScale = (perspScale * placement.userScale).clamp(0.22, 3.0);
+    final totalScale = (perspScale * placement.userScale).clamp(0.20, 3.0);
     final drawH = baseH * totalScale;
     final drawW = baseW * totalScale;
 
@@ -113,7 +114,7 @@ class _HarmonizedStandeeViewState extends State<HarmonizedStandeeView> {
 
     if (lighting.dofBlur > 0.25 && lighting.blendStrength > 0.05) {
       final sigma =
-          (lighting.dofBlur * lighting.blendStrength * 0.7).clamp(0.0, 4.5);
+          (lighting.dofBlur * lighting.blendStrength * 0.68).clamp(0.0, 4.5);
       if (sigma > 0.1) {
         standeeWidget = ImageFiltered(
           imageFilter: ui.ImageFilter.blur(
@@ -129,20 +130,20 @@ class _HarmonizedStandeeViewState extends State<HarmonizedStandeeView> {
     return Stack(
       clipBehavior: Clip.none,
       children: [
+        // NO RepaintBoundary here so BlendMode.multiply genuinely multiplies
+        // against the real floor/scene pixels beneath the character!
         if (lighting.shadowOpacity > 0.01 && lighting.blendStrength > 0.01)
           Positioned.fill(
             child: IgnorePointer(
-              child: RepaintBoundary(
-                child: CustomPaint(
-                  painter: _LiveShadowPainter(
-                    standeeImage: standeeImage,
-                    anchor: Offset(anchorX, anchorY),
-                    drawSize: Size(drawW, drawH),
-                    flipX: placement.flipX,
-                    lighting: lighting,
-                    perspective: perspective,
-                    viewportSize: viewportSize,
-                  ),
+              child: CustomPaint(
+                painter: _LiveShadowPainter(
+                  standeeImage: standeeImage,
+                  anchor: Offset(anchorX, anchorY),
+                  drawSize: Size(drawW, drawH),
+                  flipX: placement.flipX,
+                  lighting: lighting,
+                  perspective: perspective,
+                  viewportSize: viewportSize,
                 ),
               ),
             ),
@@ -185,15 +186,16 @@ class _LiveShadowPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final opacity =
-        (lighting.shadowOpacity * lighting.blendStrength).clamp(0.0, 0.9);
+        (lighting.shadowOpacity * lighting.blendStrength).clamp(0.0, 0.92);
     if (opacity <= 0.01) return;
 
     final amb = lighting.ambientColor;
+    // Deep ambient-tinted shadow multiplier for realistic floor darkening
     final shadowBaseColor = Color.fromARGB(
       255,
-      (amb.r * 255 * 0.16).round().clamp(4, 38),
-      (amb.g * 255 * 0.18).round().clamp(5, 42),
-      (amb.b * 255 * 0.24).round().clamp(8, 58),
+      (16 + amb.r * 255 * 0.20).round().clamp(10, 64),
+      (18 + amb.g * 255 * 0.22).round().clamp(12, 68),
+      (24 + amb.b * 255 * 0.28).round().clamp(16, 86),
     );
 
     final anchorNormY = anchor.dy / math.max(1.0, viewportSize.height);
@@ -210,26 +212,6 @@ class _LiveShadowPainter extends CustomPainter {
     final hAxis = basis.heightAxis;
     final flipSign = flipX ? -1.0 : 1.0;
 
-    canvas.save();
-    canvas.translate(anchor.dx, anchor.dy);
-
-    final shadowMatrix = Matrix4.identity()
-      ..setEntry(0, 0, flipSign * wAxis.dx)
-      ..setEntry(1, 0, flipSign * wAxis.dy)
-      ..setEntry(0, 1, -hAxis.dx)
-      ..setEntry(1, 1, -hAxis.dy);
-    canvas.transform(shadowMatrix.storage);
-
-    // Keep live preview blur sigma fast on mobile GPUs while full-res export uses full blur
-    final blurSigma = (2.5 + lighting.shadowSoftness * 7.5).clamp(2.0, 10.0);
-    final castPaint = Paint()
-      ..filterQuality = FilterQuality.low
-      ..colorFilter = ColorFilter.mode(
-        shadowBaseColor.withValues(alpha: (opacity * 0.55).clamp(0.0, 0.65)),
-        BlendMode.srcIn,
-      )
-      ..maskFilter = MaskFilter.blur(BlurStyle.normal, blurSigma);
-
     final srcRect = Rect.fromLTWH(
       0,
       0,
@@ -242,24 +224,86 @@ class _LiveShadowPainter extends CustomPainter {
       drawSize.width,
       drawSize.height,
     );
+
+    // 1. Directional Cast Shadow with smooth foot-to-head distance attenuation
+    canvas.save();
+    canvas.translate(anchor.dx, anchor.dy);
+
+    final shadowMatrix = Matrix4.identity()
+      ..setEntry(0, 0, flipSign * wAxis.dx)
+      ..setEntry(1, 0, flipSign * wAxis.dy)
+      ..setEntry(0, 1, -hAxis.dx)
+      ..setEntry(1, 1, -hAxis.dy);
+    canvas.transform(shadowMatrix.storage);
+
+    final softSigma = (2.8 + lighting.shadowSoftness * 8.0).clamp(2.0, 11.0);
+    final layerPad = softSigma * 2.5 + 12.0;
+    final layerRect = dstRect.inflate(layerPad);
+
+    // Multiply this whole cast shadow layer cleanly into the real floor pixels
+    canvas.saveLayer(
+      layerRect,
+      Paint()..blendMode = BlendMode.multiply,
+    );
+    final castPaint = Paint()
+      ..filterQuality = FilterQuality.low
+      ..colorFilter = ColorFilter.mode(
+        shadowBaseColor.withValues(alpha: (opacity * 0.56).clamp(0.0, 0.66)),
+        BlendMode.srcIn,
+      )
+      ..maskFilter = MaskFilter.blur(BlurStyle.normal, softSigma);
+
     canvas.drawImageRect(standeeImage, srcRect, dstRect, castPaint);
+
+    // Distance fade mask: denser near feet (y=0), softer & fainter toward head (y=-H)
+    final fadePaint = Paint()
+      ..blendMode = BlendMode.dstIn
+      ..shader = ui.Gradient.linear(
+        const Offset(0, 0),
+        Offset(0, -drawSize.height),
+        const [
+          Color(0xFFFFFFFF),
+          Color(0xCCFFFFFF),
+          Color(0x55FFFFFF),
+          Color(0x18FFFFFF),
+        ],
+        const [0.0, 0.28, 0.68, 1.0],
+      );
+    canvas.drawRect(layerRect, fadePaint);
+    canvas.restore();
     canvas.restore();
 
-    final aoW = (drawSize.width * 0.44).clamp(28.0, 180.0);
-    final aoH = (aoW * flatness * 0.62).clamp(6.0, 34.0);
-    final aoPaint = Paint()
+    // 2. Grounded Contact Ambient Occlusion directly under shoes (multiplicative)
+    final aoW = (drawSize.width * 0.38).clamp(22.0, 170.0);
+    final aoH = (aoW * flatness * 0.56).clamp(5.0, 28.0);
+    final aoOuterPaint = Paint()
+      ..blendMode = BlendMode.multiply
       ..color =
-          shadowBaseColor.withValues(alpha: (opacity * 0.72).clamp(0.0, 0.75))
+          shadowBaseColor.withValues(alpha: (opacity * 0.46).clamp(0.0, 0.58))
       ..maskFilter = MaskFilter.blur(
         BlurStyle.normal,
-        (3.5 + lighting.shadowSoftness * 5.0).clamp(2.5, 9.0),
+        (4.0 + lighting.shadowSoftness * 4.5).clamp(2.8, 9.5),
       );
+    final aoCorePaint = Paint()
+      ..blendMode = BlendMode.multiply
+      ..color =
+          shadowBaseColor.withValues(alpha: (opacity * 0.68).clamp(0.0, 0.76))
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.0);
+
     canvas.save();
-    canvas.translate(anchor.dx, anchor.dy + 1);
+    canvas.translate(anchor.dx, anchor.dy + 1.0);
     canvas.rotate(perspective.rollDeg * math.pi / 180.0);
     canvas.drawOval(
       Rect.fromCenter(center: Offset.zero, width: aoW, height: aoH),
-      aoPaint,
+      aoOuterPaint,
+    );
+    canvas.drawOval(
+      Rect.fromCenter(
+        center: Offset.zero,
+        width: aoW * 0.62,
+        height: aoH * 0.52,
+      ),
+      aoCorePaint,
     );
     canvas.restore();
   }
@@ -271,7 +315,8 @@ class _LiveShadowPainter extends CustomPainter {
         oldDelegate.drawSize != drawSize ||
         oldDelegate.flipX != flipX ||
         oldDelegate.lighting != lighting ||
-        oldDelegate.perspective != perspective;
+        oldDelegate.perspective != perspective ||
+        oldDelegate.viewportSize != viewportSize;
   }
 }
 
@@ -297,6 +342,8 @@ class _HarmonizedStandeePainter extends CustomPainter {
       final wb = lighting.whiteBalanceRgb;
       final lightVec = lighting.lightDirectionVector;
       final amb = lighting.ambientColor;
+      final key = lighting.keyLightColor;
+      final gnd = lighting.groundBounceColor;
 
       activeShader.setFloat(0, size.width);
       activeShader.setFloat(1, size.height);
@@ -318,6 +365,12 @@ class _HarmonizedStandeePainter extends CustomPainter {
       activeShader.setFloat(17, lighting.filmGrain);
       activeShader.setFloat(18, lighting.blendStrength);
       activeShader.setFloat(19, timeSeed);
+      activeShader.setFloat(20, key.r);
+      activeShader.setFloat(21, key.g);
+      activeShader.setFloat(22, key.b);
+      activeShader.setFloat(23, gnd.r);
+      activeShader.setFloat(24, gnd.g);
+      activeShader.setFloat(25, gnd.b);
       activeShader.setImageSampler(0, image);
 
       canvas.saveLayer(rect, Paint());
@@ -326,6 +379,7 @@ class _HarmonizedStandeePainter extends CustomPainter {
       return;
     }
 
+    // Graceful fallback if shader fails to compile on legacy hardware
     final wb = lighting.whiteBalanceRgb;
     final ev =
         math.pow(2.0, lighting.exposureEv * lighting.blendStrength).toDouble();

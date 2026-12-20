@@ -26,35 +26,34 @@ extension PerspectiveModeLabel on PerspectiveMode {
 
 /// Real-time 3D perspective state derived from device sensors or manual controls.
 class PerspectiveState {
-  /// Active perspective grid visualization & matching mode
+  /// Active perspective grid visualization & matching mode.
   final PerspectiveMode mode;
 
-  /// Normalized horizon Y position in viewport (0.15 = looking down, 0.5 = level, 0.8 = looking up)
+  /// Normalized horizon Y position in viewport (0.14 = looking down, 0.50 = level, 0.78 = looking up).
   final double horizonY;
 
-  /// Normalized horizontal vanishing point X (0.0 .. 1.0)
+  /// Normalized horizontal vanishing point X (0.0 .. 1.0).
   final double vanishingX;
 
-  /// Horizontal half-spread of the two vanishing points in twoPointCorner mode (0.20 .. 0.70)
+  /// Horizontal half-spread of the two vanishing points in twoPointCorner mode (0.20 .. 0.72).
   final double twoPointSpread;
 
-  /// Normalized 4-corner quad `[topLeft, topRight, bottomRight, bottomLeft]` for fourCornerPlane mode
-  /// (lets user snap the grid directly onto any tabletop, tile floor, stair, or slanted surface!)
+  /// Normalized 4-corner quad `[topLeft, topRight, bottomRight, bottomLeft]` for fourCornerPlane mode.
   final List<Offset> quadCorners;
 
-  /// Camera pitch angle in degrees (-60 looking down .. +45 looking up)
+  /// Camera pitch angle in degrees (-55 looking down .. +40 looking up).
   final double pitchDeg;
 
-  /// Camera roll angle in degrees (-30 .. +30)
+  /// Camera roll angle in degrees (-35 .. +35).
   final double rollDeg;
 
-  /// Perspective plane intensity / lens FOV factor (0.2 .. 1.5)
+  /// Perspective plane intensity / lens FOV factor (0.2 .. 1.5).
   final double depthStrength;
 
-  /// Whether perspective tracks device gyroscope/accelerometer automatically
+  /// Whether perspective tracks device gyroscope/accelerometer automatically.
   final bool sensorSyncEnabled;
 
-  /// Whether ground grid overlay is visible in viewfinder
+  /// Whether ground grid overlay is visible in viewfinder (off by default for clean framing).
   final bool showGrid;
 
   static const List<Offset> defaultQuadCorners = [
@@ -74,7 +73,7 @@ class PerspectiveState {
     this.rollDeg = 0.0,
     this.depthStrength = 0.85,
     this.sensorSyncEnabled = true,
-    this.showGrid = true,
+    this.showGrid = false,
   });
 
   PerspectiveState copyWith({
@@ -104,20 +103,22 @@ class PerspectiveState {
   }
 
   /// Perspective scale factor for a standee anchored at normalized ground position `footY`.
-  /// In fourCornerPlane mode, interpolates scale smoothly between the quad's far edge & near edge!
   double scaleFactorAtY(double footY) {
     if (mode == PerspectiveMode.fourCornerPlane && quadCorners.length == 4) {
       final farY = (quadCorners[0].dy + quadCorners[1].dy) * 0.5;
       final nearY = (quadCorners[2].dy + quadCorners[3].dy) * 0.5;
-      final farW = (quadCorners[1].dx - quadCorners[0].dx).abs().clamp(0.08, 1.0);
-      final nearW = (quadCorners[2].dx - quadCorners[3].dx).abs().clamp(0.12, 1.2);
+      final farW =
+          (quadCorners[1].dx - quadCorners[0].dx).abs().clamp(0.08, 1.0);
+      final nearW =
+          (quadCorners[2].dx - quadCorners[3].dx).abs().clamp(0.12, 1.2);
       final spanY = (nearY - farY).abs() < 0.04 ? 0.25 : (nearY - farY);
       final t = ((footY - farY) / spanY).clamp(-0.2, 1.4);
       final ratio = (farW / nearW).clamp(0.25, 1.0);
       return (ratio + (1.0 - ratio) * t).clamp(0.25, 1.55);
     }
     final safeHorizon = horizonY.clamp(0.10, 0.78);
-    final depth = ((footY - safeHorizon) / (1.0 - safeHorizon)).clamp(0.12, 1.35);
+    final depth =
+        ((footY - safeHorizon) / (1.0 - safeHorizon)).clamp(0.12, 1.35);
     return (0.28 + depth * 0.92).clamp(0.25, 1.45);
   }
 
@@ -141,7 +142,8 @@ class PerspectiveState {
       orElse: () => PerspectiveMode.onePointFloor,
     );
     List<Offset> parsedQuad = defaultQuadCorners;
-    if (json['quadCorners'] is List && (json['quadCorners'] as List).length == 4) {
+    if (json['quadCorners'] is List &&
+        (json['quadCorners'] as List).length == 4) {
       parsedQuad = (json['quadCorners'] as List).map((e) {
         final pair = e as List;
         return Offset(
@@ -160,40 +162,76 @@ class PerspectiveState {
       rollDeg: (json['rollDeg'] as num?)?.toDouble() ?? 0.0,
       depthStrength: (json['depthStrength'] as num?)?.toDouble() ?? 0.85,
       sensorSyncEnabled: json['sensorSyncEnabled'] as bool? ?? true,
-      showGrid: json['showGrid'] as bool? ?? true,
+      showGrid: json['showGrid'] as bool? ?? false,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! PerspectiveState) return false;
+    if (mode != other.mode ||
+        horizonY != other.horizonY ||
+        vanishingX != other.vanishingX ||
+        twoPointSpread != other.twoPointSpread ||
+        pitchDeg != other.pitchDeg ||
+        rollDeg != other.rollDeg ||
+        depthStrength != other.depthStrength ||
+        sensorSyncEnabled != other.sensorSyncEnabled ||
+        showGrid != other.showGrid ||
+        quadCorners.length != other.quadCorners.length) {
+      return false;
+    }
+    for (int i = 0; i < quadCorners.length; i++) {
+      if (quadCorners[i] != other.quadCorners[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        mode,
+        horizonY,
+        vanishingX,
+        twoPointSpread,
+        pitchDeg,
+        rollDeg,
+        depthStrength,
+        sensorSyncEnabled,
+        showGrid,
+        Object.hashAll(quadCorners),
+      );
 }
 
-/// Standee placement in normalized viewport coordinates (anchored at feet center).
+/// Standee placement in normalized coordinates (anchored at feet center).
 class PlacementTransform {
-  /// Normalized X of character's foot anchor (0.0 .. 1.0)
+  /// Normalized X of character's foot anchor (0.0 .. 1.0).
   final double anchorX;
 
-  /// Normalized Y of character's foot anchor (0.2 .. 0.98)
+  /// Normalized Y of character's foot anchor (0.2 .. 0.98).
   final double anchorY;
 
-  /// User manual scale multiplier on top of perspective scale (0.25 .. 2.5)
+  /// User manual scale multiplier on top of perspective scale (0.25 .. 2.5).
   final double userScale;
 
-  /// In-plane rotation in radians
+  /// In-plane rotation in radians.
   final double rotationRad;
 
-  /// Horizontal mirror flip
+  /// Horizontal mirror flip.
   final bool flipX;
 
-  /// Subtle 3D tilt X to match camera pitch (-0.35 .. +0.35 rad)
+  /// Subtle 3D tilt X to match camera pitch (-0.35 .. +0.35 rad).
   final double tiltXRad;
 
-  /// Subtle 3D yaw turn (-0.35 .. +0.35 rad)
+  /// Subtle 3D yaw turn (-0.35 .. +0.35 rad).
   final double yawYRad;
 
-  /// Automatically scale character height according to perspective depth when dragging Y
+  /// Automatically scale character height according to perspective depth when dragging Y.
   final bool lockToPerspectiveScale;
 
   const PlacementTransform({
     this.anchorX = 0.50,
-    this.anchorY = 0.84,
+    this.anchorY = 0.79,
     this.userScale = 1.0,
     this.rotationRad = 0.0,
     this.flipX = false,
@@ -249,62 +287,194 @@ class PlacementTransform {
           json['lockToPerspectiveScale'] as bool? ?? true,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is PlacementTransform &&
+        anchorX == other.anchorX &&
+        anchorY == other.anchorY &&
+        userScale == other.userScale &&
+        rotationRad == other.rotationRad &&
+        flipX == other.flipX &&
+        tiltXRad == other.tiltXRad &&
+        yawYRad == other.yawYRad &&
+        lockToPerspectiveScale == other.lockToPerspectiveScale;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        anchorX,
+        anchorY,
+        userScale,
+        rotationRad,
+        flipX,
+        tiltXRad,
+        yawYRad,
+        lockToPerspectiveScale,
+      );
 }
 
-/// Physical lighting & optical matching parameters sampled from the scene or tuned by user.
+/// Curated one-tap lighting look presets for quick creative tuning.
+class LightingPreset {
+  final String id;
+  final String label;
+  final LightingProfile Function(LightingProfile current) apply;
+
+  const LightingPreset({
+    required this.id,
+    required this.label,
+    required this.apply,
+  });
+
+  static final List<LightingPreset> builtIn = [
+    LightingPreset(
+      id: 'golden',
+      label: '暖阳',
+      apply: (c) => c.copyWith(
+        kelvin: 3800,
+        tint: 0.04,
+        exposureEv: 0.05,
+        contrast: 1.06,
+        saturation: 1.02,
+        blackLift: 0.04,
+        directionalStrength: 0.72,
+        keyLightColorValue: 0xFFFFD39B,
+        ambientColorValue: 0xFF7A6A58,
+        groundBounceColorValue: 0xFFB07B48,
+        ambientStrength: 0.44,
+        lightWrap: 0.52,
+        shadowOpacity: 0.72,
+        shadowSoftness: 0.42,
+        autoMatchEnabled: false,
+      ),
+    ),
+    LightingPreset(
+      id: 'neon',
+      label: '霓虹',
+      apply: (c) => c.copyWith(
+        kelvin: 7600,
+        tint: 0.08,
+        exposureEv: -0.38,
+        contrast: 1.08,
+        saturation: 1.06,
+        blackLift: 0.06,
+        directionalStrength: 0.78,
+        keyLightColorValue: 0xFFFF88B8,
+        ambientColorValue: 0xFF3E68A8,
+        groundBounceColorValue: 0xFF4A5878,
+        ambientStrength: 0.56,
+        lightWrap: 0.58,
+        shadowOpacity: 0.62,
+        shadowSoftness: 0.65,
+        filmGrain: 0.14,
+        autoMatchEnabled: false,
+      ),
+    ),
+    LightingPreset(
+      id: 'daylight',
+      label: '日光',
+      apply: (c) => c.copyWith(
+        kelvin: 5700,
+        tint: 0.0,
+        exposureEv: 0.10,
+        contrast: 0.98,
+        saturation: 0.96,
+        blackLift: 0.03,
+        directionalStrength: 0.52,
+        keyLightColorValue: 0xFFFFFAF0,
+        ambientColorValue: 0xFFA4B8CE,
+        groundBounceColorValue: 0xFFB8B4AE,
+        ambientStrength: 0.36,
+        lightWrap: 0.40,
+        shadowOpacity: 0.58,
+        shadowSoftness: 0.55,
+        filmGrain: 0.05,
+        autoMatchEnabled: false,
+      ),
+    ),
+    LightingPreset(
+      id: 'film',
+      label: '胶片',
+      apply: (c) => c.copyWith(
+        kelvin: 5100,
+        tint: -0.04,
+        exposureEv: -0.05,
+        contrast: 0.92,
+        saturation: 0.86,
+        blackLift: 0.10,
+        directionalStrength: 0.48,
+        ambientStrength: 0.46,
+        lightWrap: 0.55,
+        shadowOpacity: 0.55,
+        shadowSoftness: 0.68,
+        filmGrain: 0.15,
+        autoMatchEnabled: false,
+      ),
+    ),
+  ];
+}
+
+/// Physical 3-component lighting & optical matching profile sampled from the scene or tuned by user.
 class LightingProfile {
-  /// Scene color temperature in Kelvin (2600K warm candle .. 9500K cool twilight)
+  /// Scene color temperature in Kelvin (2600K warm candle .. 9500K cool twilight).
   final double kelvin;
 
-  /// Green/Magenta tint shift (-1.0 green .. +1.0 magenta)
+  /// Green/Magenta tint shift (-1.0 green .. +1.0 magenta).
   final double tint;
 
-  /// Exposure EV adjustment (-1.5 .. +1.5)
+  /// Exposure EV adjustment (-1.5 .. +1.5).
   final double exposureEv;
 
-  /// Contrast multiplier (0.6 .. 1.45)
+  /// Contrast multiplier (0.6 .. 1.45).
   final double contrast;
 
-  /// Saturation match (0.4 .. 1.45)
+  /// Saturation match (0.4 .. 1.45).
   final double saturation;
 
-  /// Atmospheric black-level lift (0.0 .. 0.25)
+  /// Atmospheric black-level lift (0.0 .. 0.25).
   final double blackLift;
 
-  /// Dominant key light azimuth in degrees (0 = right, 90 = bottom, 180 = left, 270 = top)
+  /// Dominant key light azimuth in degrees (0 = right, 90 = bottom, 180 = left, 270 = top).
   final double lightAzimuthDeg;
 
-  /// Dominant light elevation in degrees (10 = low sunset long shadow .. 80 = high noon short shadow)
+  /// Dominant light elevation in degrees (10 = low sunset long shadow .. 80 = high noon short shadow).
   final double lightElevationDeg;
 
-  /// Directional rim/key shading strength on standee (0.0 .. 1.0)
+  /// Directional rim/key shading strength on standee (0.0 .. 1.0).
   final double directionalStrength;
 
-  /// Ambient ground bounce color ARGB32
+  /// Dominant key/rim light color ARGB32 (sun / window / neon light color).
+  final int keyLightColorValue;
+
+  /// Sky / shadow ambient fill color ARGB32.
   final int ambientColorValue;
 
-  /// Ambient / ground bounce influence (0.0 .. 0.85)
+  /// Local ground / floor bounce color ARGB32 sampled around the standee's feet.
+  final int groundBounceColorValue;
+
+  /// Ambient / ground bounce influence (0.0 .. 0.85).
   final double ambientStrength;
 
-  /// Optical edge Light Wrap intensity (0.0 .. 1.0)
+  /// Optical edge Light Wrap intensity (0.0 .. 1.0).
   final double lightWrap;
 
-  /// Grounded contact AO + directional cast shadow opacity (0.0 .. 1.0)
+  /// Grounded contact AO + directional cast shadow opacity (0.0 .. 1.0).
   final double shadowOpacity;
 
-  /// Cast shadow softness / penumbra blur (0.0 .. 1.0)
+  /// Cast shadow softness / penumbra blur (0.0 .. 1.0).
   final double shadowSoftness;
 
-  /// Lens depth-of-field blur radius in px (0.0 .. 6.0)
+  /// Lens depth-of-field blur radius in px (0.0 .. 6.0).
   final double dofBlur;
 
-  /// CMOS / film grain noise match (0.0 .. 0.30)
+  /// CMOS / film grain noise match (0.0 .. 0.30).
   final double filmGrain;
 
-  /// Master harmonization blend strength (0.0 = raw cutout, 1.0 = full match)
+  /// Master harmonization blend strength (0.0 = raw cutout, 1.0 = full match).
   final double blendStrength;
 
-  /// Whether auto-lighting probe continuously updates this profile in camera preview
+  /// Whether auto-lighting probe continuously updates this profile in camera preview.
   final bool autoMatchEnabled;
 
   const LightingProfile({
@@ -317,7 +487,9 @@ class LightingProfile {
     this.lightAzimuthDeg = 315,
     this.lightElevationDeg = 42,
     this.directionalStrength = 0.62,
+    this.keyLightColorValue = 0xFFFFF5E6,
     this.ambientColorValue = 0xFF8C94A0,
+    this.groundBounceColorValue = 0xFF8C94A0,
     this.ambientStrength = 0.42,
     this.lightWrap = 0.48,
     this.shadowOpacity = 0.68,
@@ -328,9 +500,12 @@ class LightingProfile {
     this.autoMatchEnabled = true,
   });
 
+  Color get keyLightColor => Color(keyLightColorValue);
   Color get ambientColor => Color(ambientColorValue);
+  Color get groundBounceColor => Color(groundBounceColorValue);
 
-  /// Converts Kelvin + Tint into normalized linear RGB white-balance multipliers.
+  /// Converts Kelvin + Tint into luminance-normalized white-balance multipliers.
+  /// Works cleanly in linear light: warm Kelvin (<5600) boosts R/warmth, cool (>5600) boosts B.
   List<double> get whiteBalanceRgb {
     final k = kelvin.clamp(2200.0, 10000.0) / 100.0;
     double r, g, b;
@@ -348,27 +523,28 @@ class LightingProfile {
       b = 255.0;
     }
 
-    // Normalize relative to neutral D65 daylight (~6500K) and apply tint
-    double nr = (r / 255.0);
-    double ng = (g / 255.0) * (1.0 - tint * 0.14);
-    double nb = (b / 255.0) * (1.0 + tint * 0.06);
+    // Gentle compression so linear-light multiplication looks photographic rather than garish.
+    final nr = math.pow((r / 255.0).clamp(0.08, 1.0), 1.35).toDouble();
+    final ng = math.pow((g / 255.0).clamp(0.08, 1.0), 1.35).toDouble() *
+        (1.0 - tint * 0.16);
+    final nb = math.pow((b / 255.0).clamp(0.08, 1.0), 1.35).toDouble() *
+        (1.0 + tint * 0.08);
 
-    // Keep perceived luminance balanced so color temp doesn't darken/blow out exposure
-    final luma = (0.2126 * nr + 0.7152 * ng + 0.0722 * nb).clamp(0.25, 2.0);
+    final luma = (0.2126 * nr + 0.7152 * ng + 0.0722 * nb).clamp(0.20, 2.0);
     return [
-      (nr / luma).clamp(0.55, 1.45),
+      (nr / luma).clamp(0.48, 1.65),
       (ng / luma).clamp(0.55, 1.45),
-      (nb / luma).clamp(0.55, 1.45),
+      (nb / luma).clamp(0.45, 1.65),
     ];
   }
 
-  /// Normalized 2D light direction vector pointing toward light source on screen
+  /// Normalized 2D light direction vector pointing toward light source on screen.
   Offset get lightDirectionVector {
     final rad = lightAzimuthDeg * math.pi / 180.0;
     return Offset(math.cos(rad), math.sin(rad));
   }
 
-  /// Cast shadow length multiplier derived from light elevation
+  /// Cast shadow length multiplier derived from light elevation.
   double get shadowLengthFactor {
     final elevRad = lightElevationDeg.clamp(10.0, 82.0) * math.pi / 180.0;
     return (1.0 / math.tan(elevRad)).clamp(0.25, 2.2);
@@ -384,7 +560,9 @@ class LightingProfile {
     double? lightAzimuthDeg,
     double? lightElevationDeg,
     double? directionalStrength,
+    int? keyLightColorValue,
     int? ambientColorValue,
+    int? groundBounceColorValue,
     double? ambientStrength,
     double? lightWrap,
     double? shadowOpacity,
@@ -404,7 +582,10 @@ class LightingProfile {
       lightAzimuthDeg: lightAzimuthDeg ?? this.lightAzimuthDeg,
       lightElevationDeg: lightElevationDeg ?? this.lightElevationDeg,
       directionalStrength: directionalStrength ?? this.directionalStrength,
+      keyLightColorValue: keyLightColorValue ?? this.keyLightColorValue,
       ambientColorValue: ambientColorValue ?? this.ambientColorValue,
+      groundBounceColorValue:
+          groundBounceColorValue ?? this.groundBounceColorValue,
       ambientStrength: ambientStrength ?? this.ambientStrength,
       lightWrap: lightWrap ?? this.lightWrap,
       shadowOpacity: shadowOpacity ?? this.shadowOpacity,
@@ -419,12 +600,17 @@ class LightingProfile {
   /// Smoothly interpolates toward a newly probed lighting frame to prevent jitter.
   LightingProfile lerpTo(LightingProfile target, double t) {
     double lerpNum(double a, double b) => a + (b - a) * t;
-    // Shortest angular interpolation for azimuth
-    double diff = ((target.lightAzimuthDeg - lightAzimuthDeg + 540) % 360) - 180;
+    final diff =
+        ((target.lightAzimuthDeg - lightAzimuthDeg + 540) % 360) - 180;
     final nextAzimuth = (lightAzimuthDeg + diff * t + 360) % 360;
-    final cA = ambientColor;
-    final cB = target.ambientColor;
-    final blendedColor = Color.lerp(cA, cB, t) ?? cB;
+    final blendedKey =
+        Color.lerp(keyLightColor, target.keyLightColor, t) ??
+            target.keyLightColor;
+    final blendedAmb =
+        Color.lerp(ambientColor, target.ambientColor, t) ?? target.ambientColor;
+    final blendedGround =
+        Color.lerp(groundBounceColor, target.groundBounceColor, t) ??
+            target.groundBounceColor;
 
     return copyWith(
       kelvin: lerpNum(kelvin, target.kelvin),
@@ -435,7 +621,12 @@ class LightingProfile {
       blackLift: lerpNum(blackLift, target.blackLift),
       lightAzimuthDeg: nextAzimuth,
       lightElevationDeg: lerpNum(lightElevationDeg, target.lightElevationDeg),
-      ambientColorValue: blendedColor.toARGB32(),
+      directionalStrength:
+          lerpNum(directionalStrength, target.directionalStrength),
+      keyLightColorValue: blendedKey.toARGB32(),
+      ambientColorValue: blendedAmb.toARGB32(),
+      groundBounceColorValue: blendedGround.toARGB32(),
+      shadowSoftness: lerpNum(shadowSoftness, target.shadowSoftness),
       filmGrain: lerpNum(filmGrain, target.filmGrain),
     );
   }
@@ -450,7 +641,9 @@ class LightingProfile {
         'lightAzimuthDeg': lightAzimuthDeg,
         'lightElevationDeg': lightElevationDeg,
         'directionalStrength': directionalStrength,
+        'keyLightColorValue': keyLightColorValue,
         'ambientColorValue': ambientColorValue,
+        'groundBounceColorValue': groundBounceColorValue,
         'ambientStrength': ambientStrength,
         'lightWrap': lightWrap,
         'shadowOpacity': shadowOpacity,
@@ -462,6 +655,7 @@ class LightingProfile {
       };
 
   factory LightingProfile.fromJson(Map<String, dynamic> json) {
+    final ambVal = (json['ambientColorValue'] as num?)?.toInt() ?? 0xFF8C94A0;
     return LightingProfile(
       kelvin: (json['kelvin'] as num?)?.toDouble() ?? 5600,
       tint: (json['tint'] as num?)?.toDouble() ?? 0.0,
@@ -473,8 +667,11 @@ class LightingProfile {
       lightElevationDeg: (json['lightElevationDeg'] as num?)?.toDouble() ?? 42,
       directionalStrength:
           (json['directionalStrength'] as num?)?.toDouble() ?? 0.62,
-      ambientColorValue:
-          (json['ambientColorValue'] as num?)?.toInt() ?? 0xFF8C94A0,
+      keyLightColorValue:
+          (json['keyLightColorValue'] as num?)?.toInt() ?? 0xFFFFF5E6,
+      ambientColorValue: ambVal,
+      groundBounceColorValue:
+          (json['groundBounceColorValue'] as num?)?.toInt() ?? ambVal,
       ambientStrength: (json['ambientStrength'] as num?)?.toDouble() ?? 0.42,
       lightWrap: (json['lightWrap'] as num?)?.toDouble() ?? 0.48,
       shadowOpacity: (json['shadowOpacity'] as num?)?.toDouble() ?? 0.68,
@@ -485,6 +682,56 @@ class LightingProfile {
       autoMatchEnabled: json['autoMatchEnabled'] as bool? ?? true,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is LightingProfile &&
+        kelvin == other.kelvin &&
+        tint == other.tint &&
+        exposureEv == other.exposureEv &&
+        contrast == other.contrast &&
+        saturation == other.saturation &&
+        blackLift == other.blackLift &&
+        lightAzimuthDeg == other.lightAzimuthDeg &&
+        lightElevationDeg == other.lightElevationDeg &&
+        directionalStrength == other.directionalStrength &&
+        keyLightColorValue == other.keyLightColorValue &&
+        ambientColorValue == other.ambientColorValue &&
+        groundBounceColorValue == other.groundBounceColorValue &&
+        ambientStrength == other.ambientStrength &&
+        lightWrap == other.lightWrap &&
+        shadowOpacity == other.shadowOpacity &&
+        shadowSoftness == other.shadowSoftness &&
+        dofBlur == other.dofBlur &&
+        filmGrain == other.filmGrain &&
+        blendStrength == other.blendStrength &&
+        autoMatchEnabled == other.autoMatchEnabled;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        kelvin,
+        tint,
+        exposureEv,
+        contrast,
+        saturation,
+        blackLift,
+        lightAzimuthDeg,
+        lightElevationDeg,
+        directionalStrength,
+        keyLightColorValue,
+        ambientColorValue,
+        groundBounceColorValue,
+        ambientStrength,
+        lightWrap,
+        shadowOpacity,
+        shadowSoftness,
+        dofBlur,
+        filmGrain,
+        blendStrength,
+        autoMatchEnabled,
+      );
 }
 
 /// Complete non-destructive blend recipe stored with every gallery item.
@@ -538,4 +785,17 @@ class BlendRecipe {
           : const LightingProfile(),
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is BlendRecipe &&
+        standeeId == other.standeeId &&
+        placement == other.placement &&
+        perspective == other.perspective &&
+        lighting == other.lighting;
+  }
+
+  @override
+  int get hashCode => Object.hash(standeeId, placement, perspective, lighting);
 }

@@ -7,8 +7,122 @@ import 'package:sensors_plus/sensors_plus.dart';
 
 import '../models/blend_recipe.dart';
 
+/// Exact WYSIWYG coordinate mapping between a `BoxFit.cover` viewport
+/// and the underlying uncropped background photo.
+class ViewportFitTransform {
+  final double cropX;
+  final double cropY;
+  final double spanX;
+  final double spanY;
+  final double heightScaleRatio;
+
+  const ViewportFitTransform({
+    required this.cropX,
+    required this.cropY,
+    required this.spanX,
+    required this.spanY,
+    required this.heightScaleRatio,
+  });
+
+  static const ViewportFitTransform identity = ViewportFitTransform(
+    cropX: 0.0,
+    cropY: 0.0,
+    spanX: 1.0,
+    spanY: 1.0,
+    heightScaleRatio: 1.0,
+  );
+
+  /// Computes how an image of aspect `imageAspect` is cropped inside a `BoxFit.cover`
+  /// viewport of aspect `viewportAspect`.
+  factory ViewportFitTransform.cover({
+    required double viewportAspect,
+    required double imageAspect,
+  }) {
+    if (viewportAspect <= 0.01 || imageAspect <= 0.01) {
+      return identity;
+    }
+    if (imageAspect > viewportAspect) {
+      // Image is wider than viewport -> left/right cropped, full height visible.
+      final sx = (viewportAspect / imageAspect).clamp(0.1, 1.0);
+      return ViewportFitTransform(
+        cropX: (1.0 - sx) * 0.5,
+        cropY: 0.0,
+        spanX: sx,
+        spanY: 1.0,
+        heightScaleRatio: 1.0,
+      );
+    } else {
+      // Image is taller than viewport -> top/bottom cropped, full width visible.
+      final sy = (imageAspect / viewportAspect).clamp(0.1, 1.0);
+      return ViewportFitTransform(
+        cropX: 0.0,
+        cropY: (1.0 - sy) * 0.5,
+        spanX: 1.0,
+        spanY: sy,
+        heightScaleRatio: sy,
+      );
+    }
+  }
+
+  /// Maps a normalized viewport point `(vx, vy)` to normalized full-image coordinates.
+  Offset viewportToImage(Offset v) {
+    return Offset(
+      (cropX + v.dx * spanX).clamp(0.0, 1.0),
+      (cropY + v.dy * spanY).clamp(0.0, 1.0),
+    );
+  }
+
+  /// Maps a normalized full-image point `(ix, iy)` back to normalized viewport coordinates.
+  Offset imageToViewport(Offset i) {
+    return Offset(
+      ((i.dx - cropX) / spanX).clamp(0.0, 1.0),
+      ((i.dy - cropY) / spanY).clamp(0.0, 1.0),
+    );
+  }
+
+  /// Converts a viewport-space `BlendRecipe` into exact image-space coordinates
+  /// so PhotoEditorScreen and CompositorEngine match the live viewfinder pixel-for-pixel.
+  BlendRecipe recipeToImageSpace(BlendRecipe recipe) {
+    final p = recipe.perspective;
+    final pl = recipe.placement;
+
+    final imgAnchor = viewportToImage(Offset(pl.anchorX, pl.anchorY));
+    final imgHorizon = viewportToImage(Offset(p.vanishingX, p.horizonY));
+    final imgQuad = p.quadCorners.map(viewportToImage).toList(growable: false);
+
+    final nextPerspective = p.copyWith(
+      horizonY: imgHorizon.dy,
+      vanishingX: imgHorizon.dx,
+      twoPointSpread: (p.twoPointSpread * spanX).clamp(0.16, 0.72),
+      quadCorners: imgQuad,
+      pitchDeg: PerspectiveEngine.horizonYToPitchDeg(imgHorizon.dy),
+    );
+
+    // Preserve visual standee height relative to the image:
+    final oldPerspScale = pl.lockToPerspectiveScale
+        ? p.scaleFactorAtY(pl.anchorY)
+        : 1.0;
+    final newPerspScale = pl.lockToPerspectiveScale
+        ? nextPerspective.scaleFactorAtY(imgAnchor.dy)
+        : 1.0;
+    final perspRatio =
+        newPerspScale > 0.01 ? (oldPerspScale / newPerspScale) : 1.0;
+    final adjustedScale =
+        (pl.userScale * heightScaleRatio * perspRatio).clamp(0.22, 2.8);
+
+    return recipe.copyWith(
+      placement: pl.copyWith(
+        anchorX: imgAnchor.dx,
+        anchorY: imgAnchor.dy,
+        userScale: adjustedScale,
+      ),
+      perspective: nextPerspective,
+    );
+  }
+}
+
 /// Fuses device accelerometer data into real-time 3D perspective horizon & pitch/roll angles,
-/// and provides geometric helpers for perspective grid lines and standee 3D transforms.
+/// and provides geometric helpers for perspective grid lines, 3D standee transforms, and shadows.
 class PerspectiveEngine {
   StreamSubscription<AccelerometerEvent>? _accelSub;
   double _filteredPitchDeg = -8.0;
@@ -26,7 +140,8 @@ class PerspectiveEngine {
 
   /// Starts streaming smoothed pitch/roll updates derived from gravity vector.
   void startListening({
-    required void Function(double pitchDeg, double rollDeg, double horizonY) onUpdate,
+    required void Function(double pitchDeg, double rollDeg, double horizonY)
+        onUpdate,
   }) {
     stopListening();
     if (!isSupportedPlatform) return;
@@ -72,7 +187,6 @@ class PerspectiveEngine {
     double gz,
   ) {
     final horizMag = math.sqrt(gx * gx + gy * gy).clamp(0.001, 100.0);
-    // In upright portrait, +y points up; tilting phone downward makes +z face upward (>0).
     final pitchRad = -math.atan2(gz, horizMag);
     final rollRad = math.atan2(-gx, gy.abs() < 0.1 ? 0.1 : gy);
 
@@ -97,7 +211,7 @@ class PerspectiveEngine {
   }
 
   /// Builds a 3D perspective Matrix4 for rendering the standee naturally on the ground plane,
-  /// including coupling to the horizon rotation angle (`rollDeg`).
+  /// including coupling to camera pitch & horizon roll (`rollDeg`).
   static Matrix4 buildStandeeMatrix({
     required PlacementTransform placement,
     required PerspectiveState perspective,
@@ -121,6 +235,9 @@ class PerspectiveEngine {
   /// Computes continuous, non-degenerate 360-degree ground-plane basis vectors
   /// `(widthAxis, heightAxis)` mapping standee local width `u` (-W/2..+W/2) and
   /// height from feet `h` (0..H) onto 2D viewport ground coordinates around `(anchorX, anchorY)`.
+  ///
+  /// Keeps shoe-contact width grounded while preserving natural 3D body thickness
+  /// even under pure side lighting (0° / 180°) so shadows never collapse to a 1px slit.
   static ({Offset widthAxis, Offset heightAxis}) computeShadowBasis({
     required LightingProfile lighting,
     required PerspectiveState perspective,
@@ -133,12 +250,13 @@ class PerspectiveEngine {
     final flatness = contactEllipseFlatness(anchorYNorm, perspective.horizonY);
     final shadowLen = lighting.shadowLengthFactor;
 
-    final hx = castDirX * shadowLen * 0.72;
-    final hy = castDirY * shadowLen * flatness * 1.50;
+    final hx = castDirX * shadowLen * 0.78;
+    final hy = castDirY * shadowLen * flatness * 1.48;
 
-    // Perpendicular ground cross-section vector: guarantees det > 0 smoothly across all 360°!
-    final wx = castDirY * 0.88;
-    final wy = -castDirX * flatness * 0.75;
+    // Grounded horizontal base that smoothly adds subtle perpendicular floor volume
+    // when light approaches pure side-angles (|castDirY| -> 0), guaranteeing |det| > 0 everywhere.
+    final wx = castDirY * 0.92;
+    final wy = -castDirX * flatness * 0.56;
 
     final rollRad = perspective.rollDeg * math.pi / 180.0;
     final cosR = math.cos(rollRad);

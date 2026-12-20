@@ -2,7 +2,6 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
 import 'package:uuid/uuid.dart';
 
 import '../models/app_settings.dart';
@@ -13,12 +12,32 @@ import '../models/standee_asset.dart';
 import '../services/ai_relighting_service.dart';
 import '../services/compositor_engine.dart';
 import '../services/lighting_probe_service.dart';
+import '../services/perspective_engine.dart';
 import '../services/storage_service.dart';
 
-/// Central reactive controller for LumenBlend Camera across iOS, Android, Desktop, and Web.
+/// Central high-performance reactive controller for LumenBlend Camera.
+///
+/// Architecture:
+/// - High-frequency interactive state (`placementNotifier`, `perspectiveNotifier`,
+///   `lightingNotifier`) uses dedicated `ValueNotifier`s so 60/120Hz drags, pinches,
+///   and gyroscope updates ONLY repaint the minimal canvas layer (zero full-screen rebuilds).
+/// - Low-frequency structural state (standee library, gallery, active scene/mode, settings)
+///   notifies `AppController` listeners directly.
+/// - Zero main-thread image decoding: all scene analysis runs via cached `SceneLightField`
+///   built once in a background Isolate (`compute`).
 class AppController extends ChangeNotifier {
   final StorageService storage = StorageService();
   final Uuid _uuid = const Uuid();
+
+  /// Dedicated high-frequency notifiers for 60/120fps viewfinder smoothness.
+  final ValueNotifier<PlacementTransform> placementNotifier =
+      ValueNotifier<PlacementTransform>(const PlacementTransform());
+  final ValueNotifier<PerspectiveState> perspectiveNotifier =
+      ValueNotifier<PerspectiveState>(const PerspectiveState());
+  final ValueNotifier<LightingProfile> lightingNotifier =
+      ValueNotifier<LightingProfile>(const LightingProfile());
+  final ValueNotifier<ui.Image?> activeStandeeImageNotifier =
+      ValueNotifier<ui.Image?>(null);
 
   bool _initialized = false;
   bool get initialized => _initialized;
@@ -36,13 +55,16 @@ class AppController extends ChangeNotifier {
   ui.FragmentProgram? get harmonizeProgram => _harmonizeProgram;
 
   String? _activeStandeeId;
-  PlacementTransform _placement = const PlacementTransform();
-  PerspectiveState _perspective = const PerspectiveState();
-  LightingProfile _lighting = const LightingProfile();
-
+  String? _activePresetId;
   bool _mockSceneMode = false;
   SampleScene _activeSampleScene = SampleScene.builtInScenes.first;
   String? _customBackgroundPath;
+
+  String? get activePresetId => _activePresetId;
+
+  /// Cached downsampled linear light field for the active mock/imported background.
+  SceneLightField? _cachedMockLightField;
+  String? _cachedMockFieldKey;
 
   final Map<String, ui.Image> _uiImageCache = {};
 
@@ -55,18 +77,19 @@ class AppController extends ChangeNotifier {
     return _standees.first;
   }
 
-  PlacementTransform get placement => _placement;
-  PerspectiveState get perspective => _perspective;
-  LightingProfile get lighting => _lighting;
+  PlacementTransform get placement => placementNotifier.value;
+  PerspectiveState get perspective => perspectiveNotifier.value;
+  LightingProfile get lighting => lightingNotifier.value;
   bool get mockSceneMode => _mockSceneMode;
   SampleScene get activeSampleScene => _activeSampleScene;
   String? get customBackgroundPath => _customBackgroundPath;
+  double? get cachedMockAspectRatio => _cachedMockLightField?.sourceAspectRatio;
 
   BlendRecipe get currentRecipe => BlendRecipe(
         standeeId: activeStandee?.id ?? '',
-        placement: _placement,
-        perspective: _perspective,
-        lighting: _lighting,
+        placement: placement,
+        perspective: perspective,
+        lighting: lighting,
       );
 
   bool get isMobilePlatform {
@@ -75,7 +98,6 @@ class AppController extends ChangeNotifier {
         defaultTargetPlatform == TargetPlatform.iOS;
   }
 
-  /// True on platforms where `camera` plugin supports live viewfinder (Android, iOS, and Web).
   bool get supportsLiveCamera {
     if (kIsWeb) return true;
     return defaultTargetPlatform == TargetPlatform.android ||
@@ -88,41 +110,92 @@ class AppController extends ChangeNotifier {
     await storage.init();
     _settings = await storage.loadSettings();
 
-    try {
-      _harmonizeProgram =
-          await ui.FragmentProgram.fromAsset('shaders/harmonize.frag');
-    } catch (e) {
-      debugPrint('FragmentProgram load fallback: $e');
-    }
+    // Load shader, standees, and gallery in parallel for snappy startup
+    final results = await Future.wait<dynamic>([
+      _loadShaderSafe(),
+      storage.loadOrSeedStandees(),
+      storage.loadGallery(),
+    ]);
 
-    _standees = await storage.loadOrSeedStandees();
-    _gallery = await storage.loadGallery();
+    _harmonizeProgram = results[0] as ui.FragmentProgram?;
+    _standees = results[1] as List<StandeeAsset>;
+    _gallery = results[2] as List<GalleryItem>;
 
     if (_standees.isNotEmpty) {
       _activeStandeeId = _standees.first.id;
+      await _syncActiveStandeeTexture();
     }
 
-    // Pre-calibrate baseline lighting from first sample scene, then start in Live Camera mode
-    // whenever supported (Android, iOS, Web), falling back gracefully if no camera hardware exists.
     await selectSampleScene(_activeSampleScene, notify: false);
     _mockSceneMode = !supportsLiveCamera;
 
     _initialized = true;
     notifyListeners();
+
+    // Warm remaining built-in standee GPU textures silently in background for 0ms switching!
+    _prewarmStandeeTextures();
   }
 
-  Future<ui.Image?> loadUiImageForFile(String path, {bool forceReload = false}) async {
+  Future<void> _syncActiveStandeeTexture() async {
+    final s = activeStandee;
+    if (s == null) {
+      activeStandeeImageNotifier.value = null;
+      return;
+    }
+    final decoded = await loadUiImageForFile(s.cutoutPath);
+    if (activeStandee?.id == s.id) {
+      activeStandeeImageNotifier.value = decoded;
+    }
+  }
+
+  Future<void> _prewarmStandeeTextures() async {
+    for (final s in _standees.take(6)) {
+      if (_uiImageCache.containsKey(s.cutoutPath)) continue;
+      await loadUiImageForFile(s.cutoutPath);
+    }
+  }
+
+  Future<ui.FragmentProgram?> _loadShaderSafe() async {
+    try {
+      return await ui.FragmentProgram.fromAsset('shaders/harmonize.frag');
+    } catch (e) {
+      debugPrint('FragmentProgram load fallback: $e');
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final imgUi in _uiImageCache.values) {
+      imgUi.dispose();
+    }
+    _uiImageCache.clear();
+    placementNotifier.dispose();
+    perspectiveNotifier.dispose();
+    lightingNotifier.dispose();
+    activeStandeeImageNotifier.dispose();
+    super.dispose();
+  }
+
+  Future<ui.Image?> loadUiImageForFile(
+    String path, {
+    bool forceReload = false,
+  }) async {
     if (!forceReload && _uiImageCache.containsKey(path)) {
       return _uiImageCache[path];
     }
     try {
       final bytes = await storage.blobStore.readBytes(path);
       if (bytes == null) return null;
-      // Decode a crisp GPU preview mip (max 840px tall) so 4K user-imported standees
-      // stay buttery 60fps during pinch/scale/rotate; full-res bytes are still used on export!
-      final codec = await ui.instantiateImageCodec(bytes, targetHeight: 840);
+      // Decode a crisp GPU preview texture (960px tall) for sharp retina display at 60fps;
+      // full-resolution bytes are always used during high-res export!
+      final codec = await ui.instantiateImageCodec(bytes, targetHeight: 960);
       final frame = await codec.getNextFrame();
+      final prev = _uiImageCache[path];
       _uiImageCache[path] = frame.image;
+      if (prev != null && prev != frame.image) {
+        prev.dispose();
+      }
       return frame.image;
     } catch (e) {
       debugPrint('Failed decoding ui.Image from $path: $e');
@@ -131,13 +204,20 @@ class AppController extends ChangeNotifier {
   }
 
   void invalidateImageCache(String path) {
-    _uiImageCache.remove(path);
+    final prev = _uiImageCache.remove(path);
+    prev?.dispose();
     storage.blobStore.evictImageCache(path);
   }
 
   void selectStandee(String id) {
     if (_activeStandeeId == id) return;
     _activeStandeeId = id;
+    final s = activeStandee;
+    if (s != null && _uiImageCache.containsKey(s.cutoutPath)) {
+      activeStandeeImageNotifier.value = _uiImageCache[s.cutoutPath];
+    } else {
+      _syncActiveStandeeTexture();
+    }
     notifyListeners();
   }
 
@@ -148,39 +228,60 @@ class AppController extends ChangeNotifier {
   }
 
   void updatePlacement(PlacementTransform next) {
-    _placement = next;
-    notifyListeners();
+    if (placementNotifier.value == next) return;
+    placementNotifier.value = next;
   }
 
   void updatePerspective(PerspectiveState next) {
-    _perspective = next;
-    notifyListeners();
+    if (perspectiveNotifier.value == next) return;
+    perspectiveNotifier.value = next;
   }
 
-  void updateLighting(LightingProfile next) {
-    _lighting = next;
-    notifyListeners();
+  void updateLighting(LightingProfile next, {String? presetId}) {
+    if (presetId != null) {
+      _activePresetId = presetId;
+    } else if (next.autoMatchEnabled) {
+      _activePresetId = null;
+    } else if (lightingNotifier.value != next) {
+      _activePresetId = null;
+    }
+    if (lightingNotifier.value == next) return;
+    lightingNotifier.value = next;
+  }
+
+  void applyLightingPreset(LightingPreset preset) {
+    _activePresetId = preset.id;
+    lightingNotifier.value = preset.apply(lightingNotifier.value);
+  }
+
+  void enableAutoLighting() {
+    _activePresetId = null;
+    lightingNotifier.value = lightingNotifier.value.copyWith(
+      autoMatchEnabled: true,
+    );
+    reProbeMockBackgroundFast(force: true);
   }
 
   void applyProbedLighting(LightingProfile probed, {double smoothing = 0.30}) {
-    if (!_lighting.autoMatchEnabled) return;
-    _lighting = _lighting.lerpTo(probed, smoothing);
-    notifyListeners();
+    final cur = lightingNotifier.value;
+    if (!cur.autoMatchEnabled) return;
+    lightingNotifier.value = cur.lerpTo(probed, smoothing);
   }
 
   void resetPlacement() {
-    _placement = PlacementTransform(
+    placementNotifier.value = PlacementTransform(
       anchorX: _mockSceneMode ? _activeSampleScene.defaultAnchorX : 0.50,
       anchorY: _mockSceneMode ? _activeSampleScene.defaultAnchorY : 0.85,
       userScale: 1.0,
     );
-    notifyListeners();
+    reProbeMockBackgroundFast();
   }
 
   Future<void> setMockSceneMode(bool enabled) async {
+    if (_mockSceneMode == enabled) return;
     _mockSceneMode = enabled;
     if (enabled) {
-      await _probeCurrentMockBackground();
+      await _ensureMockLightFieldAndProbe();
     }
     notifyListeners();
   }
@@ -188,15 +289,15 @@ class AppController extends ChangeNotifier {
   Future<void> selectSampleScene(SampleScene scene, {bool notify = true}) async {
     _activeSampleScene = scene;
     _customBackgroundPath = null;
-    _perspective = scene.defaultPerspective.copyWith(
-      showGrid: _perspective.showGrid,
-      sensorSyncEnabled: _perspective.sensorSyncEnabled,
+    perspectiveNotifier.value = scene.defaultPerspective.copyWith(
+      showGrid: perspective.showGrid,
+      sensorSyncEnabled: perspective.sensorSyncEnabled,
     );
-    _placement = _placement.copyWith(
+    placementNotifier.value = placement.copyWith(
       anchorX: scene.defaultAnchorX,
       anchorY: scene.defaultAnchorY,
     );
-    await _probeCurrentMockBackground();
+    await _ensureMockLightFieldAndProbe();
     if (notify) notifyListeners();
   }
 
@@ -204,45 +305,62 @@ class AppController extends ChangeNotifier {
     final path = await storage.writeGalleryFile('custom_bg', bytes, ext: 'jpg');
     _customBackgroundPath = path;
     _mockSceneMode = true;
-    await _probeCurrentMockBackground();
+    _cachedMockFieldKey = null;
+    _cachedMockLightField = await SceneLightField.fromImageBytes(bytes);
+    _cachedMockFieldKey = path;
+    reProbeMockBackgroundFast();
     notifyListeners();
   }
 
-  Future<void> _probeCurrentMockBackground() async {
-    try {
-      final bytes = await readCurrentMockBackgroundBytes();
-      final decoded = img.decodeImage(bytes);
-      if (decoded != null) {
-        final probed = LightingProbeService.analyzeImage(
-          decoded,
-          anchorX: _placement.anchorX,
-          anchorY: _placement.anchorY,
-          base: _lighting,
-        );
-        _lighting = probed;
+  Future<void> _ensureMockLightFieldAndProbe() async {
+    final key = _customBackgroundPath ?? _activeSampleScene.assetPath;
+    if (_cachedMockFieldKey != key || _cachedMockLightField == null) {
+      try {
+        final bytes = await readCurrentMockBackgroundBytes();
+        _cachedMockLightField = await SceneLightField.fromImageBytes(bytes);
+        _cachedMockFieldKey = key;
+      } catch (e) {
+        debugPrint('Mock light field build error: $e');
       }
-    } catch (e) {
-      debugPrint('Mock background probe error: $e');
     }
+    reProbeMockBackgroundFast();
+  }
+
+  /// Synchronously re-probes local ambient/ground bounce & exposure at the current
+  /// character anchor in < 0.3ms using the cached `SceneLightField` (ZERO decoding!).
+  void reProbeMockBackgroundFast({bool force = false}) {
+    if (!_mockSceneMode) return;
+    if (!force && !lighting.autoMatchEnabled) return;
+    final field = _cachedMockLightField;
+    if (field == null) return;
+    lightingNotifier.value = LightingProbeService.analyzeLightField(
+      field,
+      anchorX: placement.anchorX,
+      anchorY: placement.anchorY,
+      base: lighting,
+    );
   }
 
   Future<void> reProbeMockBackgroundAtAnchor() async {
-    if (!_mockSceneMode || !_lighting.autoMatchEnabled) return;
-    await _probeCurrentMockBackground();
-    notifyListeners();
+    if (!_mockSceneMode || !lighting.autoMatchEnabled) return;
+    await _ensureMockLightFieldAndProbe();
   }
 
   Future<Uint8List> readCurrentMockBackgroundBytes() async {
     if (_customBackgroundPath != null) {
-      final customBytes = await storage.blobStore.readBytes(_customBackgroundPath!);
+      final customBytes =
+          await storage.blobStore.readBytes(_customBackgroundPath!);
       if (customBytes != null) return customBytes;
     }
     final data = await rootBundle.load(_activeSampleScene.assetPath);
     return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
   }
 
+  /// Captures & blends with exact WYSIWYG viewport-to-image coordinate mapping
+  /// so exported photos match the live viewfinder pixel-for-pixel.
   Future<GalleryItem> captureAndBlend({
     required Uint8List backgroundBytes,
+    double? viewportAspectRatio,
     bool autoProbeBeforeRender = true,
   }) async {
     final standee = activeStandee;
@@ -250,31 +368,43 @@ class AppController extends ChangeNotifier {
       throw Exception('请先在素材库添加至少一张二次元立绘');
     }
 
-    LightingProfile finalLighting = _lighting;
-    if (autoProbeBeforeRender && _lighting.autoMatchEnabled) {
-      final decodedBg = img.decodeImage(backgroundBytes);
-      if (decodedBg != null) {
-        finalLighting = LightingProbeService.analyzeImage(
-          decodedBg,
-          anchorX: _placement.anchorX,
-          anchorY: _placement.anchorY,
-          base: _lighting,
-        );
-        _lighting = finalLighting;
-      }
+    // Reuse cached SceneLightField in mock mode to avoid redundant background decoding!
+    final field = (_mockSceneMode && _cachedMockLightField != null)
+        ? _cachedMockLightField
+        : await SceneLightField.fromImageBytes(backgroundBytes);
+
+    var recipe = BlendRecipe(
+      standeeId: standee.id,
+      placement: placement,
+      perspective: perspective,
+      lighting: lighting,
+    );
+
+    // Map viewport-space BoxFit.cover coordinates to exact canonical image-space coordinates!
+    if (viewportAspectRatio != null && field != null) {
+      final fit = ViewportFitTransform.cover(
+        viewportAspect: viewportAspectRatio,
+        imageAspect: field.sourceAspectRatio,
+      );
+      recipe = fit.recipeToImageSpace(recipe);
     }
 
-    final recipe = BlendRecipe(
-      standeeId: standee.id,
-      placement: _placement,
-      perspective: _perspective,
-      lighting: finalLighting,
-    );
+    if (autoProbeBeforeRender && recipe.lighting.autoMatchEnabled && field != null) {
+      final probed = LightingProbeService.analyzeLightField(
+        field,
+        anchorX: recipe.placement.anchorX,
+        anchorY: recipe.placement.anchorY,
+        base: recipe.lighting,
+      );
+      recipe = recipe.copyWith(lighting: probed);
+      lightingNotifier.value = probed;
+    }
 
     final standeeBytes = await storage.blobStore.readBytes(standee.cutoutPath);
     if (standeeBytes == null) {
       throw Exception('立绘素材文件读取失败');
     }
+
     final compositeBytes = await CompositorEngine.renderComposite(
       backgroundBytes: backgroundBytes,
       standeePngBytes: standeeBytes,
@@ -320,6 +450,7 @@ class AppController extends ChangeNotifier {
     if (bgBytes == null || standeeBytes == null) {
       throw Exception('原始背景或立绘素材丢失');
     }
+
     final compBytes = await CompositorEngine.renderComposite(
       backgroundBytes: bgBytes,
       standeePngBytes: standeeBytes,
@@ -407,7 +538,10 @@ class AppController extends ChangeNotifier {
     return updated;
   }
 
-  Future<void> toggleGalleryAiPreference(GalleryItem item, bool preferAi) async {
+  Future<void> toggleGalleryAiPreference(
+    GalleryItem item,
+    bool preferAi,
+  ) async {
     final updated = item.copyWith(preferAiVersion: preferAi);
     _gallery = _gallery.map((e) => e.id == item.id ? updated : e).toList();
     await storage.saveGallery(_gallery);
@@ -425,9 +559,16 @@ class AppController extends ChangeNotifier {
     _customBackgroundPath = item.backgroundPath;
     _mockSceneMode = true;
     _activeStandeeId = item.recipe.standeeId;
-    _placement = item.recipe.placement;
-    _perspective = item.recipe.perspective;
-    _lighting = item.recipe.lighting;
+    placementNotifier.value = item.recipe.placement;
+    perspectiveNotifier.value = item.recipe.perspective;
+    lightingNotifier.value = item.recipe.lighting;
+    _cachedMockFieldKey = null;
+    final bytes = await storage.blobStore.readBytes(item.backgroundPath);
+    if (bytes != null) {
+      _cachedMockLightField = await SceneLightField.fromImageBytes(bytes);
+      _cachedMockFieldKey = item.backgroundPath;
+    }
+    await _syncActiveStandeeTexture();
     notifyListeners();
   }
 
@@ -452,11 +593,13 @@ class AppController extends ChangeNotifier {
     invalidateImageCache(saved.cutoutPath);
 
     if (overwriteId != null && _standees.any((e) => e.id == overwriteId)) {
-      _standees = _standees.map((e) => e.id == overwriteId ? saved : e).toList();
+      _standees =
+          _standees.map((e) => e.id == overwriteId ? saved : e).toList();
     } else {
       _standees = [saved, ..._standees];
     }
     _activeStandeeId = saved.id;
+    await _syncActiveStandeeTexture();
     await storage.saveStandees(_standees);
     notifyListeners();
     return saved;
@@ -478,6 +621,7 @@ class AppController extends ChangeNotifier {
     _standees = _standees.where((e) => e.id != asset.id).toList();
     if (_activeStandeeId == asset.id) {
       _activeStandeeId = _standees.isNotEmpty ? _standees.first.id : null;
+      await _syncActiveStandeeTexture();
     }
     await storage.saveStandees(_standees);
     notifyListeners();

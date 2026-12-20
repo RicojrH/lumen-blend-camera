@@ -1,7 +1,6 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:image/image.dart' as img;
 
 import '../models/app_settings.dart';
 import '../models/blend_recipe.dart';
@@ -20,12 +19,10 @@ import 'ai_engine_screen.dart';
 
 enum _CompareViewMode { liveEdit, compareOriginal, compareAi }
 
-/// Feature 2b: Full-screen Non-Destructive Photo Adjustment & Re-Blend Studio ("再次溶图").
-/// - Live GPU preview over the preserved original background photo
-/// - Adjust all physical lighting, shadow, optical DOF/grain, and placement/perspective parameters
-/// - Swap anime standee directly onto the same photo OR load back into Camera Viewfinder
-/// - Run optional Cloud / Custom AI Deep Relighting (Gemini / OpenAI / IC-Light)
-/// - Interactive Before/After split slider comparison + save overwrite / save copy / export to album
+/// Non-Destructive Photo Refinement & Re-Blend Studio ("再次溶图").
+/// - Dedicated `ValueNotifier<BlendRecipe>` for 60/120fps drag & slider updates.
+/// - Background-thread `SceneLightField` cached once for <0.3ms instant auto-reprobe.
+/// - One-tap look presets + 360° light compass + shadow/optics + standee swap + AI relight.
 class PhotoEditorScreen extends StatefulWidget {
   final AppController controller;
   final GalleryItem initialItem;
@@ -42,18 +39,20 @@ class PhotoEditorScreen extends StatefulWidget {
 
 class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   late GalleryItem _item;
-  late BlendRecipe _recipe;
+  late final ValueNotifier<BlendRecipe> _recipeNotifier;
 
   ui.Image? _standeeUiImage;
   String? _loadedStandeePath;
+  SceneLightField? _cachedLightField;
   double _bgAspectRatio = 9 / 16;
 
-  int _activeTab = 0; // 0=光影, 1=阴影光学, 2=再次溶图(换立绘/透视), 3=AI精修
+  int _activeTab = 0; // 0=光影, 1=阴影, 2=构图, 3=AI
   _CompareViewMode _viewMode = _CompareViewMode.liveEdit;
   bool _showGrid = false;
   bool _isSaving = false;
   bool _isRunningAi = false;
   bool _hasUnsavedChanges = false;
+  String? _activePresetId;
 
   // Multi-touch placement baseline
   double _startScale = 1.0;
@@ -62,16 +61,23 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   Offset _startFocal = Offset.zero;
 
   AppController get _ctrl => widget.controller;
+  BlendRecipe get _recipe => _recipeNotifier.value;
 
   @override
   void initState() {
     super.initState();
     _item = widget.initialItem;
-    _recipe = _item.recipe;
+    _recipeNotifier = ValueNotifier<BlendRecipe>(_item.recipe);
     if (_item.hasAiEnhancement && _item.preferAiVersion) {
       _viewMode = _CompareViewMode.compareAi;
     }
     _loadResources();
+  }
+
+  @override
+  void dispose() {
+    _recipeNotifier.dispose();
+    super.dispose();
   }
 
   Future<void> _loadResources() async {
@@ -79,9 +85,13 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     try {
       final bytes = await _ctrl.storage.blobStore.readBytes(_item.backgroundPath);
       if (bytes != null) {
-        final decoded = await decodeImageFromList(bytes);
-        if (mounted && decoded.height > 0) {
-          setState(() => _bgAspectRatio = decoded.width / decoded.height);
+        final field = await SceneLightField.fromImageBytes(bytes);
+        if (!mounted) return;
+        if (field != null) {
+          setState(() {
+            _cachedLightField = field;
+            _bgAspectRatio = field.sourceAspectRatio;
+          });
         }
       }
     } catch (_) {}
@@ -90,7 +100,9 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   Future<void> _loadStandeeImage(String standeeId) async {
     final standee = _ctrl.findStandeeById(standeeId);
     if (standee == null) return;
-    if (_loadedStandeePath == standee.cutoutPath && _standeeUiImage != null) return;
+    if (_loadedStandeePath == standee.cutoutPath && _standeeUiImage != null) {
+      return;
+    }
     final imgUi = await _ctrl.loadUiImageForFile(standee.cutoutPath);
     if (!mounted) return;
     setState(() {
@@ -99,43 +111,35 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     });
   }
 
-  void _updateRecipe(BlendRecipe next) {
-    setState(() {
-      _recipe = next;
-      _hasUnsavedChanges = true;
-      if (_viewMode == _CompareViewMode.compareAi) {
-        _viewMode = _CompareViewMode.liveEdit;
-      }
-    });
+  void _updateRecipe(BlendRecipe next, {String? presetId}) {
+    _recipeNotifier.value = next;
+    final needsHeaderUpdate = !_hasUnsavedChanges ||
+        _viewMode == _CompareViewMode.compareAi ||
+        _activePresetId != presetId;
+    _hasUnsavedChanges = true;
+    _activePresetId = presetId;
+    if (_viewMode == _CompareViewMode.compareAi) {
+      _viewMode = _CompareViewMode.liveEdit;
+    }
+    if (needsHeaderUpdate && mounted) {
+      setState(() {});
+    }
   }
 
-  Future<void> _reProbeLightingFromBackground() async {
-    try {
-      final bytes = await _ctrl.storage.blobStore.readBytes(_item.backgroundPath);
-      if (bytes == null) return;
-      final decoded = img.decodeImage(bytes);
-      if (decoded == null) return;
-      final probed = LightingProbeService.analyzeImage(
-        decoded,
-        anchorX: _recipe.placement.anchorX,
-        anchorY: _recipe.placement.anchorY,
-        base: _recipe.lighting,
-      );
-      _updateRecipe(_recipe.copyWith(lighting: probed));
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已重新采样环境光：${probed.kelvin.round()}K · 主光 ${probed.lightAzimuthDeg.round()}°',
-          ),
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('环境光分析失败：$e')),
-      );
+  void _reProbeLightingFast() {
+    final field = _cachedLightField;
+    if (field == null) {
+      _showToast('背景光场加载中，请稍候重试');
+      return;
     }
+    final probed = LightingProbeService.analyzeLightField(
+      field,
+      anchorX: _recipe.placement.anchorX,
+      anchorY: _recipe.placement.anchorY,
+      base: _recipe.lighting.copyWith(autoMatchEnabled: true),
+    );
+    _updateRecipe(_recipe.copyWith(lighting: probed), presetId: null);
+    _showToast('已自动匹配环境光：${probed.kelvin.round()}K · 主光 ${probed.lightAzimuthDeg.round()}°');
   }
 
   Future<void> _saveRender({required bool asNewCopy}) async {
@@ -152,16 +156,10 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         if (!asNewCopy) _item = updated;
         _hasUnsavedChanges = false;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(asNewCopy ? '已另存为新溶图成品' : '已高清渲染并保存修改'),
-        ),
-      );
+      _showToast(asNewCopy ? '已另存为新作品' : '已保存高清渲染结果');
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('渲染保存失败：$e')),
-      );
+      _showToast('渲染保存失败：$e');
     } finally {
       if (mounted) setState(() => _isSaving = false);
     }
@@ -186,37 +184,40 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         _hasUnsavedChanges = false;
         _viewMode = _CompareViewMode.compareAi;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('AI 深度光影溶图完成！可左右滑动对比效果')),
-      );
+      _showToast('AI 深度光影重绘完成，左右滑动可对比效果');
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('AI 深度溶图失败：$e')),
-      );
+      _showToast('AI 深度溶图失败：$e');
     } finally {
       if (mounted) setState(() => _isRunningAi = false);
     }
   }
 
   Future<void> _exportCurrent() async {
-    // Save unsaved edits first so exported photo reflects latest adjustments
     if (_hasUnsavedChanges) {
       await _saveRender(asNewCopy: false);
     }
-    final targetPath = _viewMode == _CompareViewMode.compareAi && _item.hasAiEnhancement
-        ? _item.aiEnhancedPath!
-        : _item.displayPath;
+    final targetPath =
+        _viewMode == _CompareViewMode.compareAi && _item.hasAiEnhancement
+            ? _item.aiEnhancedPath!
+            : _item.displayPath;
     final msg = await _ctrl.storage.exportToSystemAlbum(targetPath);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    _showToast(msg);
   }
 
   Future<void> _reopenInCamera() async {
     await _ctrl.loadGalleryItemIntoCamera(_item.copyWith(recipe: _recipe));
     if (!mounted) return;
-    // Pop back to root CameraBlendScreen
     Navigator.of(context).popUntil((route) => route.isFirst);
+  }
+
+  void _showToast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(duration: const Duration(seconds: 2), content: Text(msg)),
+    );
   }
 
   @override
@@ -224,17 +225,35 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     return Scaffold(
       backgroundColor: AppTheme.bgObsidian,
       appBar: AppBar(
-        title: Text(
-          _item.title,
-          style: const TextStyle(fontSize: 15),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text(
+                _item.title,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 15),
+              ),
+            ),
+            if (_hasUnsavedChanges)
+              Container(
+                width: 6,
+                height: 6,
+                margin: const EdgeInsets.only(left: 6),
+                decoration: const BoxDecoration(
+                  color: AppTheme.accentAmber,
+                  shape: BoxShape.circle,
+                ),
+              ),
+          ],
         ),
         actions: [
           IconButton(
-            tooltip: '对比模式切换',
+            tooltip: '原图对比',
             icon: Icon(
               _viewMode == _CompareViewMode.liveEdit
                   ? Icons.compare_rounded
                   : Icons.edit_rounded,
+              size: 20,
               color: _viewMode == _CompareViewMode.liveEdit
                   ? AppTheme.textPrimary
                   : AppTheme.accentAmber,
@@ -252,18 +271,22 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             },
           ),
           IconButton(
-            tooltip: '导出至系统相册',
-            icon: const Icon(Icons.download_rounded),
+            tooltip: '导出到相册',
+            icon: const Icon(Icons.download_rounded, size: 20),
             onPressed: _isSaving ? null : _exportCurrent,
           ),
           PopupMenuButton<String>(
             icon: _isSaving
                 ? const SizedBox(
-                    width: 18,
-                    height: 18,
+                    width: 17,
+                    height: 17,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.save_rounded, color: AppTheme.accentAmber),
+                : const Icon(
+                    Icons.check_circle_outline_rounded,
+                    color: AppTheme.accentAmber,
+                    size: 21,
+                  ),
             color: AppTheme.surfaceElevated,
             onSelected: (v) {
               if (v == 'overwrite') {
@@ -275,24 +298,24 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
               }
             },
             itemBuilder: (_) => const [
-              PopupMenuItem(value: 'overwrite', child: Text('高清渲染并覆盖保存')),
-              PopupMenuItem(value: 'copy', child: Text('另存为新溶图作品')),
-              PopupMenuItem(value: 'camera', child: Text('带入相机再次溶图')),
+              PopupMenuItem(value: 'overwrite', child: Text('覆盖保存')),
+              PopupMenuItem(value: 'copy', child: Text('另存为新作品')),
+              PopupMenuItem(value: 'camera', child: Text('带入相机重溶')),
             ],
           ),
         ],
       ),
       body: Column(
         children: [
-          // 1. Live Interactive Preview Canvas (or Before/After Comparison Curtain)
+          // 1. Live Preview Canvas (high-framerate via ValueListenableBuilder)
           Expanded(
             child: Center(
               child: Padding(
-                padding: const EdgeInsets.all(10),
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
                 child: AspectRatio(
                   aspectRatio: _bgAspectRatio.clamp(0.45, 1.8),
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(14),
                     child: _buildCanvasPreview(),
                   ),
                 ),
@@ -300,42 +323,41 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             ),
           ),
 
-          // 2. Bottom Non-Destructive Adjustment Deck
+          // 2. Clean Bottom Adjustment Deck
           Container(
             decoration: const BoxDecoration(
               color: AppTheme.surfaceDark,
-              border: Border(top: BorderSide(color: AppTheme.borderSubtle)),
+              border: Border(top: BorderSide(color: AppTheme.borderHairline)),
             ),
             child: SafeArea(
               top: false,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  // Tab Switcher
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
                     child: Row(
                       children: [
                         _EditorTabButton(
-                          label: '光影匹配',
+                          label: '光影',
                           icon: Icons.wb_sunny_outlined,
                           selected: _activeTab == 0,
                           onTap: () => setState(() => _activeTab = 0),
                         ),
                         _EditorTabButton(
-                          label: '阴影光学',
+                          label: '阴影',
                           icon: Icons.blur_on_rounded,
                           selected: _activeTab == 1,
                           onTap: () => setState(() => _activeTab = 1),
                         ),
                         _EditorTabButton(
-                          label: '再次溶图',
+                          label: '构图',
                           icon: Icons.switch_account_outlined,
                           selected: _activeTab == 2,
                           onTap: () => setState(() => _activeTab = 2),
                         ),
                         _EditorTabButton(
-                          label: 'AI 精修',
+                          label: 'AI',
                           icon: Icons.auto_awesome_rounded,
                           selected: _activeTab == 3,
                           accent: true,
@@ -344,10 +366,12 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                       ],
                     ),
                   ),
-
                   SizedBox(
-                    height: 214,
-                    child: _buildActiveTabPanel(),
+                    height: 204,
+                    child: ValueListenableBuilder<BlendRecipe>(
+                      valueListenable: _recipeNotifier,
+                      builder: (_, recipe, __) => _buildActiveTabPanel(recipe),
+                    ),
                   ),
                 ],
               ),
@@ -372,64 +396,83 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
             onScaleStart: (d) {
-              _startScale = _recipe.placement.userScale;
-              _startRot = _recipe.placement.rotationRad;
-              _startAnchor = Offset(
-                _recipe.placement.anchorX,
-                _recipe.placement.anchorY,
-              );
+              final pl = _recipe.placement;
+              _startScale = pl.userScale;
+              _startRot = pl.rotationRad;
+              _startAnchor = Offset(pl.anchorX, pl.anchorY);
               _startFocal = d.focalPoint;
             },
             onScaleUpdate: (d) {
               final delta = d.focalPoint - _startFocal;
-              final nx = (_startAnchor.dx + delta.dx / size.width).clamp(0.05, 0.95);
-              final ny = (_startAnchor.dy + delta.dy / size.height).clamp(0.22, 0.98);
+              final nx =
+                  (_startAnchor.dx + delta.dx / size.width).clamp(0.05, 0.95);
+              final ny =
+                  (_startAnchor.dy + delta.dy / size.height).clamp(0.22, 0.98);
               final ns = (_startScale * d.scale).clamp(0.25, 2.5);
               final nr = d.pointerCount >= 2
                   ? (_startRot + d.rotation).clamp(-1.2, 1.2)
                   : _recipe.placement.rotationRad;
 
-              _updateRecipe(
-                _recipe.copyWith(
-                  placement: _recipe.placement.copyWith(
-                    anchorX: nx,
-                    anchorY: ny,
-                    userScale: ns,
-                    rotationRad: nr,
-                  ),
+              var nextRecipe = _recipe.copyWith(
+                placement: _recipe.placement.copyWith(
+                  anchorX: nx,
+                  anchorY: ny,
+                  userScale: ns,
+                  rotationRad: nr,
                 ),
               );
+              if (nextRecipe.lighting.autoMatchEnabled &&
+                  _cachedLightField != null) {
+                nextRecipe = nextRecipe.copyWith(
+                  lighting: LightingProbeService.analyzeLightField(
+                    _cachedLightField!,
+                    anchorX: nx,
+                    anchorY: ny,
+                    base: nextRecipe.lighting,
+                  ),
+                );
+              }
+              _updateRecipe(nextRecipe, presetId: _activePresetId);
             },
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                bgWidget,
-                if (_showGrid)
-                  CustomPaint(
-                    painter: PerspectiveGridPainter(
-                      perspective: _recipe.perspective.copyWith(showGrid: true),
-                      placement: _recipe.placement,
-                      lighting: _recipe.lighting,
-                    ),
-                  ),
-                if (_standeeUiImage != null)
-                  HarmonizedStandeeView(
-                    standeeImage: _standeeUiImage!,
-                    shaderProgram: _ctrl.harmonizeProgram,
-                    viewportSize: size,
-                    placement: _recipe.placement,
-                    perspective: _recipe.perspective,
-                    lighting: _recipe.lighting,
-                  ),
-                if (_showGrid)
-                  Positioned.fill(
-                    child: InteractiveHorizonOverlay(
-                      perspective: _recipe.perspective.copyWith(showGrid: true),
-                      onChanged: (nextP) =>
-                          _updateRecipe(_recipe.copyWith(perspective: nextP)),
-                    ),
-                  ),
-              ],
+            child: ValueListenableBuilder<BlendRecipe>(
+              valueListenable: _recipeNotifier,
+              builder: (_, recipe, __) {
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    bgWidget,
+                    if (_showGrid)
+                      CustomPaint(
+                        painter: PerspectiveGridPainter(
+                          perspective:
+                              recipe.perspective.copyWith(showGrid: true),
+                          placement: recipe.placement,
+                          lighting: recipe.lighting,
+                        ),
+                      ),
+                    if (_standeeUiImage != null)
+                      HarmonizedStandeeView(
+                        standeeImage: _standeeUiImage!,
+                        shaderProgram: _ctrl.harmonizeProgram,
+                        viewportSize: size,
+                        placement: recipe.placement,
+                        perspective: recipe.perspective,
+                        lighting: recipe.lighting,
+                      ),
+                    if (_showGrid)
+                      Positioned.fill(
+                        child: InteractiveHorizonOverlay(
+                          perspective:
+                              recipe.perspective.copyWith(showGrid: true),
+                          onChanged: (nextP) => _updateRecipe(
+                            recipe.copyWith(perspective: nextP),
+                            presetId: _activePresetId,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
             ),
           );
         },
@@ -438,8 +481,8 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
     if (_viewMode == _CompareViewMode.compareOriginal) {
       return BeforeAfterSlider(
-        beforeLabel: '原始环境照片',
-        afterLabel: '端侧物理溶图',
+        beforeLabel: '原始照片',
+        afterLabel: '光影溶图',
         beforeChild: bgWidget,
         afterChild: buildLiveComposite(),
       );
@@ -447,8 +490,8 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
     if (_viewMode == _CompareViewMode.compareAi && _item.hasAiEnhancement) {
       return BeforeAfterSlider(
-        beforeLabel: '端侧物理溶图',
-        afterLabel: 'AI 深度光影重绘',
+        beforeLabel: '端侧溶图',
+        afterLabel: 'AI 精修',
         beforeChild: _ctrl.storage.blobStore.buildImage(
           _item.compositePath,
           fit: BoxFit.cover,
@@ -463,63 +506,100 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     return buildLiveComposite();
   }
 
-  Widget _buildActiveTabPanel() {
+  Widget _buildActiveTabPanel(BlendRecipe recipe) {
     switch (_activeTab) {
       case 0:
-        return _buildLightingTab();
+        return _buildLightingTab(recipe);
       case 1:
-        return _buildShadowOpticsTab();
+        return _buildShadowOpticsTab(recipe);
       case 2:
-        return _buildReBlendTab();
+        return _buildReBlendTab(recipe);
       default:
-        return _buildAiRelightTab();
+        return _buildAiRelightTab(recipe);
     }
   }
 
-  Widget _buildLightingTab() {
-    final l = _recipe.lighting;
+  Widget _buildLightingTab(BlendRecipe recipe) {
+    final l = recipe.lighting;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
       children: [
+        // One-tap presets strip
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              _MiniChip(
+                label: '自动匹配',
+                selected: l.autoMatchEnabled,
+                onTap: _reProbeLightingFast,
+              ),
+              ...LightingPreset.builtIn.map(
+                (preset) => _MiniChip(
+                  label: preset.label,
+                  selected: !l.autoMatchEnabled && _activePresetId == preset.id,
+                  onTap: () => _updateRecipe(
+                    recipe.copyWith(lighting: preset.apply(l)),
+                    presetId: preset.id,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
         Row(
           children: [
             LightCompassDial(
               azimuthDeg: l.lightAzimuthDeg,
-              size: 108,
+              size: 88,
               onChanged: (deg) => _updateRecipe(
-                _recipe.copyWith(lighting: l.copyWith(lightAzimuthDeg: deg)),
+                recipe.copyWith(
+                  lighting: l.copyWith(
+                    lightAzimuthDeg: deg,
+                    autoMatchEnabled: false,
+                  ),
+                ),
               ),
             ),
-            const SizedBox(width: 14),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '光源方向：${l.lightAzimuthDeg.round()}°',
-                    style: const TextStyle(
-                      color: AppTheme.accentAmber,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
+                  _ParamSlider(
+                    label: '色温',
+                    valueText: '${l.kelvin.round()}K',
+                    value: l.kelvin,
+                    min: 2600,
+                    max: 9500,
+                    onChanged: (v) => _updateRecipe(
+                      recipe.copyWith(
+                        lighting: l.copyWith(kelvin: v, autoMatchEnabled: false),
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 3),
-                  const Text(
-                    '拖动圆盘太阳点，自由调整受光面和影子投射方向',
-                    style: TextStyle(color: AppTheme.textSecondary, fontSize: 11),
-                  ),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: _reProbeLightingFromBackground,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      side: const BorderSide(color: AppTheme.accentAmber),
+                  _ParamSlider(
+                    label: '明暗',
+                    valueText:
+                        '${l.exposureEv >= 0 ? '+' : ''}${l.exposureEv.toStringAsFixed(2)}',
+                    value: l.exposureEv,
+                    min: -1.4,
+                    max: 1.2,
+                    onChanged: (v) => _updateRecipe(
+                      recipe.copyWith(
+                        lighting:
+                            l.copyWith(exposureEv: v, autoMatchEnabled: false),
+                      ),
                     ),
-                    icon: const Icon(Icons.colorize_rounded,
-                        size: 15, color: AppTheme.accentAmber),
-                    label: const Text(
-                      '一键自动匹配环境光',
-                      style: TextStyle(fontSize: 11.5, color: AppTheme.accentAmber),
+                  ),
+                  _ParamSlider(
+                    label: '融合强度',
+                    valueText: '${(l.blendStrength * 100).round()}%',
+                    value: l.blendStrength,
+                    min: 0.0,
+                    max: 1.0,
+                    onChanged: (v) => _updateRecipe(
+                      recipe.copyWith(lighting: l.copyWith(blendStrength: v)),
                     ),
                   ),
                 ],
@@ -527,183 +607,170 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             ),
           ],
         ),
-        const SizedBox(height: 8),
-        _ParamSlider(
-          label: '画面冷暖 (暖↔冷)',
-          valueText: '${l.kelvin.round()}K',
-          value: l.kelvin,
-          min: 2600,
-          max: 9500,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(kelvin: v))),
-        ),
-        _ParamSlider(
-          label: '人物明暗 (暗↔亮)',
-          valueText: '${l.exposureEv >= 0 ? '+' : ''}${l.exposureEv.toStringAsFixed(2)}',
-          value: l.exposureEv,
-          min: -1.4,
-          max: 1.2,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(exposureEv: v))),
-        ),
+        const SizedBox(height: 4),
         _ParamSlider(
           label: '明暗反差',
           valueText: l.contrast.toStringAsFixed(2),
           value: l.contrast,
           min: 0.65,
           max: 1.40,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(contrast: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(contrast: v)),
+          ),
         ),
         _ParamSlider(
-          label: '色彩鲜艳度',
+          label: '色彩饱和',
           valueText: '${(l.saturation * 100).round()}%',
           value: l.saturation,
           min: 0.45,
           max: 1.40,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(saturation: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(saturation: v)),
+          ),
         ),
         _ParamSlider(
-          label: '暗部柔和 (去死黑)',
+          label: '暗部柔和',
           valueText: '${(l.blackLift * 100).round()}%',
           value: l.blackLift,
           min: 0.0,
           max: 0.24,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(blackLift: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(blackLift: v)),
+          ),
         ),
         _ParamSlider(
-          label: '侧边受光强度',
+          label: '侧光强度',
           valueText: '${(l.directionalStrength * 100).round()}%',
           value: l.directionalStrength,
           min: 0.0,
           max: 1.0,
           onChanged: (v) => _updateRecipe(
-            _recipe.copyWith(lighting: l.copyWith(directionalStrength: v)),
+            recipe.copyWith(lighting: l.copyWith(directionalStrength: v)),
           ),
         ),
         _ParamSlider(
-          label: '环境反光染色',
+          label: '环境反光',
           valueText: '${(l.ambientStrength * 100).round()}%',
           value: l.ambientStrength,
           min: 0.0,
           max: 0.85,
           onChanged: (v) => _updateRecipe(
-            _recipe.copyWith(lighting: l.copyWith(ambientStrength: v)),
+            recipe.copyWith(lighting: l.copyWith(ambientStrength: v)),
           ),
         ),
         _ParamSlider(
-          label: '边缘融光 (去生硬)',
+          label: '边缘融光',
           valueText: '${(l.lightWrap * 100).round()}%',
           value: l.lightWrap,
           min: 0.0,
           max: 1.0,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(lightWrap: v))),
-        ),
-        _ParamSlider(
-          label: '整体融合强度',
-          valueText: '${(l.blendStrength * 100).round()}%',
-          value: l.blendStrength,
-          min: 0.0,
-          max: 1.0,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(blendStrength: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(lightWrap: v)),
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildShadowOpticsTab() {
-    final l = _recipe.lighting;
+  Widget _buildShadowOpticsTab(BlendRecipe recipe) {
+    final l = recipe.lighting;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
       children: [
         _ParamSlider(
-          label: '影子深浅',
+          label: '阴影深浅',
           valueText: '${(l.shadowOpacity * 100).round()}%',
           value: l.shadowOpacity,
           min: 0.0,
           max: 1.0,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(shadowOpacity: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(shadowOpacity: v)),
+          ),
         ),
         _ParamSlider(
-          label: '影子虚化程度',
+          label: '阴影柔化',
           valueText: '${(l.shadowSoftness * 100).round()}%',
           value: l.shadowSoftness,
           min: 0.05,
           max: 1.0,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(shadowSoftness: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(shadowSoftness: v)),
+          ),
         ),
         _ParamSlider(
-          label: '影子长短 (光源高低)',
+          label: '阴影长短',
           valueText: '${l.lightElevationDeg.round()}°',
           value: l.lightElevationDeg,
           min: 12,
           max: 78,
           onChanged: (v) => _updateRecipe(
-            _recipe.copyWith(lighting: l.copyWith(lightElevationDeg: v)),
+            recipe.copyWith(lighting: l.copyWith(lightElevationDeg: v)),
           ),
         ),
         _ParamSlider(
-          label: '人物虚化 (匹配景深)',
+          label: '景深虚化',
           valueText: '${l.dofBlur.toStringAsFixed(1)}px',
           value: l.dofBlur,
           min: 0.0,
           max: 5.5,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(dofBlur: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(dofBlur: v)),
+          ),
         ),
         _ParamSlider(
-          label: '照片颗粒感',
+          label: '胶片颗粒',
           valueText: '${(l.filmGrain * 100).round()}%',
           value: l.filmGrain,
           min: 0.0,
           max: 0.28,
-          onChanged: (v) => _updateRecipe(_recipe.copyWith(lighting: l.copyWith(filmGrain: v))),
+          onChanged: (v) => _updateRecipe(
+            recipe.copyWith(lighting: l.copyWith(filmGrain: v)),
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildReBlendTab() {
+  Widget _buildReBlendTab(BlendRecipe recipe) {
     final standees = _ctrl.standees;
-    final p = _recipe.perspective;
-    final pl = _recipe.placement;
+    final p = recipe.perspective;
+    final pl = recipe.placement;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
       children: [
-        const Text(
-          '在当前实景中更换二次元立绘（直接在画面上拖动/双指缩放）：',
-          style: TextStyle(color: AppTheme.textSecondary, fontSize: 11.5),
-        ),
-        const SizedBox(height: 8),
         SizedBox(
-          height: 62,
+          height: 52,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             itemCount: standees.length,
             separatorBuilder: (_, __) => const SizedBox(width: 8),
             itemBuilder: (_, idx) {
               final s = standees[idx];
-              final selected = _recipe.standeeId == s.id;
+              final selected = recipe.standeeId == s.id;
               return GestureDetector(
                 onTap: () {
-                  _updateRecipe(_recipe.copyWith(standeeId: s.id));
+                  _updateRecipe(recipe.copyWith(standeeId: s.id));
                   _loadStandeeImage(s.id);
                 },
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding: const EdgeInsets.fromLTRB(5, 4, 11, 4),
                   decoration: BoxDecoration(
                     color: selected
-                        ? AppTheme.accentAmber.withValues(alpha: 0.2)
+                        ? AppTheme.accentAmber.withValues(alpha: 0.18)
                         : AppTheme.surfaceElevated,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(26),
                     border: Border.all(
-                      color: selected ? AppTheme.accentAmber : AppTheme.borderSubtle,
+                      color:
+                          selected ? AppTheme.accentAmber : AppTheme.borderHairline,
                     ),
                   ),
                   child: Row(
                     children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
+                      ClipOval(
                         child: SizedBox(
-                          width: 42,
-                          height: 48,
+                          width: 38,
+                          height: 38,
                           child: _ctrl.storage.blobStore.buildImage(
                             s.cutoutPath,
                             fit: BoxFit.cover,
@@ -711,20 +778,15 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 74),
-                        child: Text(
-                          s.name.split('·').first.trim(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: selected
-                                ? AppTheme.accentAmber
-                                : AppTheme.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
+                      const SizedBox(width: 7),
+                      Text(
+                        s.name.split('·').first.trim(),
+                        style: TextStyle(
+                          color: selected
+                              ? AppTheme.accentAmber
+                              : AppTheme.textPrimary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
@@ -734,44 +796,47 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             },
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         Row(
           children: [
-            FilterChip(
-              label: const Text('透视网格'),
+            _MiniChip(
+              label: '透视网格',
               selected: _showGrid,
-              onSelected: (v) => setState(() => _showGrid = v),
+              onTap: () => setState(() => _showGrid = !_showGrid),
             ),
-            const SizedBox(width: 8),
-            FilterChip(
-              label: const Text('左右翻转'),
+            _MiniChip(
+              label: '左右翻转',
               selected: pl.flipX,
-              onSelected: (v) => _updateRecipe(
-                _recipe.copyWith(placement: pl.copyWith(flipX: v)),
+              onTap: () => _updateRecipe(
+                recipe.copyWith(placement: pl.copyWith(flipX: !pl.flipX)),
               ),
             ),
             const Spacer(),
             TextButton.icon(
               onPressed: _reopenInCamera,
-              icon: const Icon(Icons.camera_rounded, size: 16),
-              label: const Text('进相机重溶', style: TextStyle(fontSize: 12)),
+              icon: const Icon(Icons.camera_rounded, size: 15),
+              label: const Text('带入相机', style: TextStyle(fontSize: 11.5)),
             ),
           ],
         ),
         if (_showGrid)
           Padding(
-            padding: const EdgeInsets.only(top: 6, bottom: 4),
-            child: Wrap(
-              spacing: 6,
-              children: PerspectiveMode.values.map((m) {
-                return ChoiceChip(
-                  label: Text(m.label),
-                  selected: p.mode == m,
-                  onSelected: (_) => _updateRecipe(
-                    _recipe.copyWith(perspective: p.copyWith(mode: m)),
-                  ),
-                );
-              }).toList(),
+            padding: const EdgeInsets.only(top: 4, bottom: 4),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: PerspectiveMode.values
+                    .map(
+                      (m) => _MiniChip(
+                        label: m.label,
+                        selected: p.mode == m,
+                        onTap: () => _updateRecipe(
+                          recipe.copyWith(perspective: p.copyWith(mode: m)),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
             ),
           ),
         _ParamSlider(
@@ -781,7 +846,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
           min: 0.14,
           max: 0.76,
           onChanged: (v) => _updateRecipe(
-            _recipe.copyWith(
+            recipe.copyWith(
               perspective: p.copyWith(
                 horizonY: v,
                 pitchDeg: PerspectiveEngine.horizonYToPitchDeg(v),
@@ -790,23 +855,23 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
           ),
         ),
         _ParamSlider(
-          label: '地平线倾斜角度',
+          label: '画面倾斜',
           valueText: '${p.rollDeg.toStringAsFixed(1)}°',
           value: p.rollDeg,
           min: -35.0,
           max: 35.0,
           onChanged: (v) => _updateRecipe(
-            _recipe.copyWith(perspective: p.copyWith(rollDeg: v)),
+            recipe.copyWith(perspective: p.copyWith(rollDeg: v)),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildAiRelightTab() {
+  Widget _buildAiRelightTab(BlendRecipe recipe) {
     final s = _ctrl.settings;
     final previewPrompt = AiRelightingService.buildLightingAwarePrompt(
-      lighting: _recipe.lighting,
+      lighting: recipe.lighting,
       basePrompt: s.customRelightPrompt,
     );
 
@@ -816,17 +881,23 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         Row(
           children: [
             Icon(
-              s.isAiConfigured ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+              s.isAiConfigured
+                  ? Icons.check_circle_rounded
+                  : Icons.info_outline_rounded,
               size: 16,
-              color: s.isAiConfigured ? AppTheme.accentMint : AppTheme.accentAmber,
+              color:
+                  s.isAiConfigured ? AppTheme.accentMint : AppTheme.accentAmber,
             ),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
                 s.isAiConfigured
-                    ? '当前接口：${s.aiProvider.displayName} (${s.effectiveModel})'
-                    : '尚未填写 AI 密钥，点击右侧配置 Gemini / OpenAI / IC-Light',
-                style: const TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
+                    ? '${s.aiProvider.displayName} (${s.effectiveModel})'
+                    : '未配置云端 AI 密钥（可选增强）',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(color: AppTheme.textPrimary, fontSize: 12),
               ),
             ),
             TextButton(
@@ -834,20 +905,19 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                 await AiEngineScreen.push(context, _ctrl);
                 if (mounted) setState(() {});
               },
-              child: const Text('AI 引擎接入', style: TextStyle(fontSize: 12)),
+              child: const Text('配置', style: TextStyle(fontSize: 12)),
             ),
           ],
         ),
-        const SizedBox(height: 6),
         Container(
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
             color: AppTheme.surfaceElevated,
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: AppTheme.borderSubtle),
+            border: Border.all(color: AppTheme.borderHairline),
           ),
           child: Text(
-            '自动注入物理光影参数 Prompt：\n$previewPrompt',
+            previewPrompt,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
@@ -857,7 +927,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         Row(
           children: [
             Expanded(
@@ -865,21 +935,21 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                 style: FilledButton.styleFrom(
                   backgroundColor: AppTheme.accentAmber,
                   foregroundColor: Colors.black,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  padding: const EdgeInsets.symmetric(vertical: 11),
                 ),
                 onPressed: _isRunningAi ? null : _runAiDeepRelight,
                 icon: _isRunningAi
                     ? const SizedBox(
-                        width: 16,
-                        height: 16,
+                        width: 15,
+                        height: 15,
                         child: CircularProgressIndicator(
                           strokeWidth: 2,
                           color: Colors.black,
                         ),
                       )
-                    : const Icon(Icons.auto_awesome_rounded, size: 18),
+                    : const Icon(Icons.auto_awesome_rounded, size: 17),
                 label: Text(
-                  _isRunningAi ? '正在执行 AI 深度光影重绘...' : '一键 AI 深度溶图精修',
+                  _isRunningAi ? 'AI 重绘中...' : '一键 AI 深度重绘',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               ),
@@ -895,7 +965,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                   });
                 },
                 child: Text(
-                  _viewMode == _CompareViewMode.compareAi ? '返回编辑' : '对比 AI',
+                  _viewMode == _CompareViewMode.compareAi ? '编辑' : '对比 AI',
                 ),
               ),
             ],
@@ -936,7 +1006,7 @@ class _EditorTabButton extends StatelessWidget {
                 : AppTheme.surfaceElevated,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: selected ? activeColor : AppTheme.borderSubtle,
+              color: selected ? activeColor : AppTheme.borderHairline,
             ),
           ),
           child: Row(
@@ -964,6 +1034,48 @@ class _EditorTabButton extends StatelessWidget {
   }
 }
 
+class _MiniChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _MiniChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: selected
+                ? AppTheme.accentAmber.withValues(alpha: 0.18)
+                : AppTheme.surfaceElevated,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: selected ? AppTheme.accentAmber : AppTheme.borderHairline,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? AppTheme.accentAmber : AppTheme.textSecondary,
+              fontSize: 11,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ParamSlider extends StatelessWidget {
   final String label;
   final String valueText;
@@ -984,32 +1096,41 @@ class _ParamSlider extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: 32,
+      height: 29,
       child: Row(
         children: [
           SizedBox(
-            width: 130,
+            width: 66,
             child: Text(
               label,
-              style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12),
+              style:
+                  const TextStyle(color: AppTheme.textSecondary, fontSize: 11.5),
             ),
           ),
           Expanded(
-            child: Slider(
-              value: value.clamp(min, max),
-              min: min,
-              max: max,
-              onChanged: onChanged,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2.0,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+              ),
+              child: Slider(
+                value: value.clamp(min, max),
+                min: min,
+                max: max,
+                onChanged: onChanged,
+              ),
             ),
           ),
           SizedBox(
-            width: 48,
+            width: 46,
             child: Text(
               valueText,
               textAlign: TextAlign.right,
               style: const TextStyle(
                 color: AppTheme.textPrimary,
                 fontSize: 11,
+                fontWeight: FontWeight.w600,
                 fontFeatures: [FontFeature.tabularFigures()],
               ),
             ),

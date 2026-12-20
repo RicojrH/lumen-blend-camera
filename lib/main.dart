@@ -48,38 +48,35 @@ class _LumenBlendAppState extends State<LumenBlendApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '自动溶图相机 · LumenBlend',
+      title: 'LumenBlend · 自动溶图相机',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,
       builder: (context, child) {
         return LayoutBuilder(
           builder: (context, constraints) {
-            // On mobile phones (iOS / Android), render full-bleed edge-to-edge.
-            // On wide desktop / tablet displays, present inside a sleek smartphone camera frame
-            // so portrait 9:16 camera perspective & composition stay true to mobile hardware.
             if (constraints.maxWidth <= 560) {
               return child ?? const SizedBox.shrink();
             }
-            final targetH = (constraints.maxHeight - 32).clamp(560.0, 920.0);
+            final targetH = (constraints.maxHeight - 28).clamp(580.0, 920.0);
             final targetW = (targetH * (9.0 / 19.2)).clamp(360.0, 440.0);
             return ColoredBox(
-              color: const Color(0xFF05070B),
+              color: const Color(0xFF040508),
               child: Center(
                 child: Container(
                   width: targetW,
                   height: targetH,
                   decoration: BoxDecoration(
                     color: AppTheme.bgObsidian,
-                    borderRadius: BorderRadius.circular(32),
+                    borderRadius: BorderRadius.circular(34),
                     border: Border.all(
-                      color: const Color(0xFF2B3448),
-                      width: 2.5,
+                      color: const Color(0x26FFFFFF),
+                      width: 1.5,
                     ),
                     boxShadow: const [
                       BoxShadow(
-                        color: Color(0xAA000000),
-                        blurRadius: 42,
-                        spreadRadius: 4,
+                        color: Color(0xCC000000),
+                        blurRadius: 48,
+                        spreadRadius: 2,
                       ),
                     ],
                   ),
@@ -87,7 +84,7 @@ class _LumenBlendAppState extends State<LumenBlendApp> {
                   child: MediaQuery(
                     data: MediaQuery.of(context).copyWith(
                       size: Size(targetW, targetH),
-                      padding: const EdgeInsets.only(top: 12, bottom: 8),
+                      padding: const EdgeInsets.only(top: 10, bottom: 8),
                     ),
                     child: child ?? const SizedBox.shrink(),
                   ),
@@ -135,49 +132,45 @@ class _BootstrapSplash extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 72,
-              height: 72,
+              width: 60,
+              height: 60,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: AppTheme.surfaceElevated,
                 border: Border.all(
-                  color: AppTheme.accentAmber.withValues(alpha: 0.7),
-                  width: 2,
+                  color: AppTheme.accentAmber.withValues(alpha: 0.65),
+                  width: 1.5,
                 ),
               ),
               child: const Icon(
                 Icons.camera_rounded,
                 color: AppTheme.accentAmber,
-                size: 34,
+                size: 28,
               ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 16),
             const Text(
-              'LumenBlend · 自动溶图相机',
+              'LumenBlend',
               style: TextStyle(
                 color: AppTheme.textPrimary,
-                fontSize: 18,
+                fontSize: 19,
                 fontWeight: FontWeight.w700,
-                letterSpacing: 0.5,
+                letterSpacing: 1.2,
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             const Text(
-              '正在加载光影着色器与内置二次元立绘抠图...',
-              style: TextStyle(color: AppTheme.textSecondary, fontSize: 12.5),
+              '正在初始化光影引擎...',
+              style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
             ),
             const SizedBox(height: 20),
             const SizedBox(
-              width: 140,
+              width: 120,
               child: LinearProgressIndicator(
+                minHeight: 2,
                 color: AppTheme.accentAmber,
                 backgroundColor: AppTheme.surfaceElevated,
               ),
-            ),
-            const SizedBox(height: 22),
-            const Text(
-              '作者：@没品人类之一 · B站 space.bilibili.com/396896138',
-              style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
             ),
           ],
         ),

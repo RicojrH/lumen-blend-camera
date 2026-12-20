@@ -32,8 +32,8 @@ class SampleScene {
         rollDeg: 0.0,
         depthStrength: 0.90,
       ),
-      defaultAnchorX: 0.43,
-      defaultAnchorY: 0.88,
+      defaultAnchorX: 0.44,
+      defaultAnchorY: 0.79,
     ),
     SampleScene(
       id: 'tokyo_night',
@@ -48,7 +48,7 @@ class SampleScene {
         depthStrength: 1.05,
       ),
       defaultAnchorX: 0.50,
-      defaultAnchorY: 0.87,
+      defaultAnchorY: 0.79,
     ),
     SampleScene(
       id: 'park_daylight',
@@ -63,7 +63,7 @@ class SampleScene {
         depthStrength: 0.95,
       ),
       defaultAnchorX: 0.50,
-      defaultAnchorY: 0.86,
+      defaultAnchorY: 0.79,
     ),
   ];
 }
